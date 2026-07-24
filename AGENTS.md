@@ -6,13 +6,13 @@ A short contributor guide for the LLM Tracing Proxy — a small aiohttp-based re
 
 The project is intentionally flat. There is no source tree or package.
 
-- `trace_llm.py` — single-file async proxy (~300 lines). Public surface: `load_providers(path)`, `route(path, providers)`, `make_app(providers, quiet)`, `main()`. Private helpers (`_mask`, `_try_format_json`, `_ts`, `_separator`) handle formatting. `_TeeWriter` mirrors stdout to a per-run log file when `--log-dir` is enabled.
-- `tests/` — pytest suite (`test_helpers.py`, `test_routing.py`, `test_proxy.py`).
+- `trace_llm.py` — single-file async proxy (~580 lines). Public surface: `load_providers(path)`, `route(path, providers)`, `make_app(providers, quiet, detail_stream=None, log_dir=None)`, `main()`, `session_id_for(body, headers)`. Private helpers (`_mask`, `_try_format_json`, `_ts`, `_separator`) format the detailed JSON log; `_format_human`, `_log_human`, `_compute_delta`, `_parse_sse_chunk` drive the human-oriented stdout output. `_TeeWriter` mirrors stdout to a per-run log file when `--log-dir` is enabled.
+- `tests/` — pytest suite (`test_helpers.py`, `test_routing.py`, `test_proxy.py`, `test_human.py`).
 - `pyproject.toml` — dependency manifest (Python ≥ 3.12, `aiohttp`) plus the `[dependency-groups] dev` group (`pytest`, `pytest-asyncio`) and `[tool.pytest.ini_options]` (`asyncio_mode = "auto"`). Locked in `uv.lock`.
 - `.python-version`, `.envrc` — pin Python 3.12 and export any environment-specific tokens your local providers need.
 - `providers.toml.example` — committed template for the provider routing table (`[providers]` section). Copy to `providers.toml` (gitignored) on first checkout and edit that local copy.
 - `opencode.json` / `opencode.json-sample` — consumer-side provider config showing expected `baseURL` values.
-- `log/` — created at runtime; not committed.
+- `log/` — created at runtime; not committed. Holds per-run JSON traces (`<UTC-timestamp>.log` + `latest.log` symlink) and per-session delta state (`sessions/<session_id>.json`).
 
 ## Build, Test, and Development Commands
 
@@ -33,13 +33,28 @@ Each run creates `log/<UTC-timestamp>.log` (line-buffered) and refreshes the `lo
 
 Request flow at runtime:
 
-1. `main()` parses CLI args, calls `load_providers(args.providers)` to read `providers.toml`, then builds the app via `make_app(providers, quiet)`.
+1. `main()` parses CLI args, calls `load_providers(args.providers)` to read `providers.toml`, opens a per-run log file (or skips it with `--no-log-dir`), then builds the app via `make_app(providers, quiet, detail_stream=log_file, log_dir=log_dir)`.
 2. Every incoming request hits the wildcard route, which calls `handle()`.
 3. `handle()` calls `route(request.path, app["providers"])` to match a prefix. First match in dict order wins (pin this in `test_routing.py` when adding providers).
 4. Matched requests are forwarded to the upstream base URL; the upstream `Host` header is rewritten and hop-by-hop headers are stripped.
 5. Bodies are read in full for non-streaming responses and streamed chunk-by-chunk when the request body has `"stream": true`.
 
-Tests target three layers: pure helpers (`_mask`, `_try_format_json`, `load_providers`), the pure `route()` function, and the live app via `make_app` against a `TestServer` fake upstream.
+Two parallel output channels:
+
+- **Detailed JSON log** (per-run file) — every request and response is written in full via `log_request`/`log_response`, with secrets masked via `_mask`. Goes to the run's log file when `--log-dir` is enabled, else to stdout.
+- **Human-oriented stdout** (when not `--quiet`) — delta-trimmed and ANSI-formatted. See "Human-oriented output" below.
+
+Tests target three layers: pure helpers (`_mask`, `_try_format_json`, `load_providers`), the pure `route()` function, the live app via `make_app` against a `TestServer` fake upstream, and the human-output helpers (`session_id_for`, `_compute_delta`, `_parse_sse_chunk`, `_format_human`).
+
+## Human-oriented output
+
+Stdout gets a separate, human-readable stream alongside the detailed log file. ANSI codes are applied only when stdout is a TTY (so the log file stays clean of escape sequences).
+
+- **Session ID** is read from `request_body["client_metadata"]["session_id"]` (Codex envelope field), with a fallback to parsing the `x-codex-turn-metadata` header. See `session_id_for()` and `log/` for samples.
+- **Per-session state** lives in `log/sessions/<session_id>.json` — a list of per-item SHA-256 hashes of the last seen `input[]`. Survives proxy restarts. Writes are atomic (tmp + replace) and best-effort (errors swallowed).
+- **Delta trimming**: `_compute_delta(prev_hashes, new_items)` returns the new tail items beyond the prior prefix. If an earlier (non-last) item hash diverges, the char delta is summed and emitted as a backtrack warning.
+- **Backtrack warning**: a red standalone line like `⚠ backtrack: 86 chars changed in earlier context` when the client edits buried context instead of just appending a new turn.
+- **Streaming SSE**: during a streamed response, each chunk is parsed via `_parse_sse_chunk`. `response.reasoning_text.delta` is emitted in italics; `response.output_text.delta` is emitted as normal text. Other events are ignored for human output but still flow to the client and the log file unchanged.
 
 ## Coding Style & Naming Conventions
 

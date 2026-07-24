@@ -111,37 +111,221 @@ def _ts() -> str:
     return datetime.now(timezone.utc).strftime("%H:%M:%S.%f")[:-3]
 
 
-def log_request(provider: str, method: str, url: str, headers: dict, body: bytes | None) -> None:
-    print(f"\n{_separator(f'REQUEST  [{provider}] {_ts()}')}")
-    print(f"{method} {url}")
+def log_request(provider: str, method: str, url: str, headers: dict, body: bytes | None, detail_stream=None) -> None:
+    """Write detailed JSON request log. Goes to detail_stream if provided, else stdout."""
+    out = detail_stream if detail_stream is not None else sys.stdout
+    print(f"\n{_separator(f'REQUEST  [{provider}] {_ts()}')}", file=out)
+    print(f"{method} {url}", file=out)
     for h in ("content-type", "x-api-key", "anthropic-version", "authorization"):
         val = headers.get(h)
         if val:
-            print(f"  {h}: {_mask(val) if h in SECRET_HEADERS else val}")
+            print(f"  {h}: {_mask(val) if h in SECRET_HEADERS else val}", file=out)
     if body:
-        print(f"\n{_try_format_json(body)}")
-    sys.stdout.flush()
+        print(f"\n{_try_format_json(body)}", file=out)
+    out.flush()
 
 
-def log_response(provider: str, status: int, headers: dict, body: bytes | None, elapsed_ms: float) -> None:
-    print(f"\n{_separator(f'RESPONSE {status} [{provider}] {_ts()} ({elapsed_ms:.0f}ms)')}")
+def log_response(provider: str, status: int, headers: dict, body: bytes | None, elapsed_ms: float, detail_stream=None) -> None:
+    """Write detailed JSON response log. Goes to detail_stream if provided, else stdout."""
+    out = detail_stream if detail_stream is not None else sys.stdout
+    print(f"\n{_separator(f'RESPONSE {status} [{provider}] {_ts()} ({elapsed_ms:.0f}ms)')}", file=out)
     for h in ("content-type", "x-request-id", "request-id"):
         val = headers.get(h)
         if val:
-            print(f"  {h}: {val}")
+            print(f"  {h}: {val}", file=out)
     if body:
-        print(f"\n{_try_format_json(body)}")
-    sys.stdout.flush()
+        print(f"\n{_try_format_json(body)}", file=out)
+    out.flush()
 
 
 # ---------------------------------------------------------------------------
 # Request handler
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Human-oriented stdout, session state, SSE parsing
+# ---------------------------------------------------------------------------
+
+_ANSI_BOLD = "\033[1m"
+_ANSI_ITALIC = "\033[3m"
+_ANSI_RED = "\033[31m"
+_ANSI_RESET = "\033[0m"
+
+
+def _real_stdout():
+    """Return the unredirected stdout (bypasses _TeeWriter if installed)."""
+    return getattr(sys, "__stdout__", None) or sys.stdout
+
+
+def _is_human_tty() -> bool:
+    """True only when the real stdout is attached to a terminal."""
+    try:
+        return _real_stdout().isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+def _format_human(text: str, style: str) -> str:
+    """Wrap text with ANSI codes if stdout is a TTY; otherwise plain.
+    style ∈ {"bold", "italic", "normal", "red"}.
+    """
+    if not _is_human_tty():
+        return text
+    if style == "bold":
+        return f"{_ANSI_BOLD}{text}{_ANSI_RESET}"
+    if style == "italic":
+        return f"{_ANSI_ITALIC}{text}{_ANSI_RESET}"
+    if style == "red":
+        return f"{_ANSI_RED}{text}{_ANSI_RESET}"
+    return text
+
+
+def _log_human(text: str, style: str = "normal") -> None:
+    """Write human-oriented text to the real stdout (not the detailed log file)."""
+    print(_format_human(text, style), file=_real_stdout(), flush=True)
+
+
+def _hash_input_item(item) -> str:
+    """Stable 16-char hash for an input[] item, used to detect context backtracks."""
+    import hashlib
+    canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()[:16]
+
+
+def session_id_for(body, headers) -> str | None:
+    """Extract the Codex session ID. Looks at body['client_metadata']['session_id']
+    first, then falls back to the x-codex-turn-metadata header (stringified JSON)."""
+    meta = body.get("client_metadata") if isinstance(body, dict) else None
+    if isinstance(meta, dict):
+        sid = meta.get("session_id")
+        if sid:
+            return sid
+    hdr = headers.get("x-codex-turn-metadata") if isinstance(headers, dict) else None
+    if hdr:
+        try:
+            inner = json.loads(hdr)
+            sid = inner.get("session_id")
+            if sid:
+                return sid
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return None
+
+
+def _session_state_path(log_dir: Path, session_id: str) -> Path:
+    return log_dir / "sessions" / f"{session_id}.json"
+
+
+def _load_session_state(log_dir, session_id: str) -> dict:
+    """Load the last seen input[] for this session. Missing file → empty state."""
+    path = _session_state_path(log_dir, session_id)
+    if not path.is_file():
+        return {"input_hashes": []}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {"input_hashes": []}
+        hashes = data.get("input_hashes", [])
+        return {"input_hashes": hashes if isinstance(hashes, list) else []}
+    except (OSError, json.JSONDecodeError):
+        return {"input_hashes": []}
+
+
+def _save_session_state(log_dir, session_id: str, state: dict) -> None:
+    """Atomically write session state. Errors are swallowed (state is best-effort)."""
+    path = _session_state_path(log_dir, session_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, sort_keys=True)
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _compute_delta(prev_hashes: list[str], new_items: list[dict]) -> tuple[list, int]:
+    """Compare new_items to a prior list of per-item hashes.
+    Returns (delta_items, backtrack_chars):
+      - delta_items: items appended beyond the prior prefix (the new "client → agent")
+      - backtrack_chars: total character delta of any non-last item that diverged
+    Common case (clean extension): delta = tail, backtrack = 0.
+    Edit to a non-last item: counts as a backtrack; the last item still counts as delta.
+    """
+    prev_n = len(prev_hashes)
+    new_n = len(new_items)
+    if prev_n == 0:
+        return list(new_items), 0
+
+    prefix_matches = all(
+        _hash_input_item(new_items[i]) == prev_hashes[i]
+        for i in range(min(prev_n, new_n))
+    )
+    if prefix_matches:
+        if new_n >= prev_n:
+            return list(new_items[prev_n:]), 0
+        # Client truncated earlier context — treat as backtrack. We don't have
+        # the dropped items anymore, so estimate from their stored hash lengths.
+        return [], sum(len(prev_hashes[i]) for i in range(new_n, prev_n))
+
+    backtrack = 0
+    for i in range(min(prev_n, new_n)):
+        if _hash_input_item(new_items[i]) != prev_hashes[i] and i < new_n - 1:
+            backtrack += abs(
+                len(json.dumps(new_items[i], sort_keys=True))
+                - len(json.dumps(prev_hashes[i]))
+            )
+    return (list(new_items[prev_n:]) if new_n > prev_n else []), backtrack
+
+
+def _extract_user_text(item) -> str:
+    """Best-effort text extraction from an OpenAI Responses input item."""
+    if not isinstance(item, dict):
+        return ""
+    content = item.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for c in content:
+            if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"):
+                parts.append(str(c.get("text", "")))
+        return "\n".join(parts)
+    return ""
+
+
+def _parse_sse_chunk(chunk: bytes) -> tuple[str | None, dict | None]:
+    """Parse one SSE chunk. Returns (event_type, data_dict) or (None, None).
+    Chunks may split mid-event; incomplete events return (None, None).
+    """
+    try:
+        text = chunk.decode("utf-8", errors="replace")
+    except Exception:
+        return None, None
+    event_type = None
+    data_str = None
+    for line in text.splitlines():
+        if line.startswith("event: "):
+            event_type = line[len("event: "):].strip()
+        elif line.startswith("data: "):
+            data_str = line[len("data: "):].strip()
+    if event_type is None or data_str is None:
+        return None, None
+    if data_str == "[DONE]":
+        return event_type, None
+    try:
+        return event_type, json.loads(data_str)
+    except json.JSONDecodeError:
+        return event_type, None
+
+
 async def handle(request: web.Request) -> web.Response | web.StreamResponse:
     session: ClientSession = request.app["session"]
     quiet: bool = request.app["quiet"]
     providers: dict[str, str] = request.app["providers"]
+    detail_stream = request.app.get("detail_stream")
+    log_dir = request.app.get("log_dir")
 
     matched = route(request.path, providers)
     if matched is None:
@@ -153,7 +337,6 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
     provider, upstream, remainder = matched
     upstream_url = f"{upstream}{remainder}"
 
-    # Forward headers, skip hop-by-hop
     fwd_headers = {
         k: v for k, v in request.headers.items()
         if k.lower() not in HOP_BY_HOP and k.lower() != "host"
@@ -162,31 +345,54 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
 
     req_body = await request.read()
 
+    # Detailed JSON log (always written, even when human output is quiet).
+    log_request(provider, request.method, upstream_url, dict(request.headers), req_body, detail_stream)
+
+    parsed_body: dict | None = None
+    if req_body:
+        try:
+            parsed_body = json.loads(req_body)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            pass
+
+    # Human-oriented output: session delta + backtrack warning.
     if not quiet:
-        log_request(provider, request.method, upstream_url, dict(request.headers), req_body)
+        sid = session_id_for(parsed_body or {}, dict(request.headers))
+        new_items = (parsed_body or {}).get("input", []) if isinstance(parsed_body, dict) else []
+        if sid and isinstance(new_items, list):
+            state = _load_session_state(log_dir, sid) if log_dir else {"input_hashes": []}
+            prev_hashes = state.get("input_hashes", [])
+            delta_items, backtrack_chars = _compute_delta(prev_hashes, new_items)
+            if backtrack_chars:
+                _log_human(f"⚠ backtrack: {backtrack_chars} chars changed in earlier context", "red")
+            # Emit the last user message in the delta in bold (the new "client → agent").
+            for item in reversed(delta_items):
+                txt = _extract_user_text(item)
+                if txt:
+                    _log_human(f"client → agent:\n{txt}", "bold")
+                    break
+            if log_dir:
+                meta = (parsed_body or {}).get("client_metadata") if isinstance(parsed_body, dict) else None
+                turn_id = meta.get("turn_id") if isinstance(meta, dict) else None
+                _save_session_state(log_dir, sid, {
+                    "input_hashes": [_hash_input_item(i) for i in new_items],
+                    "last_turn_id": turn_id,
+                })
 
     t0 = time.monotonic()
 
-    # Check if this is a streaming request
     is_stream = False
-    if req_body:
-        try:
-            parsed = json.loads(req_body)
-            is_stream = parsed.get("stream", False)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            pass
+    if parsed_body is not None:
+        is_stream = parsed_body.get("stream", False)
 
     timeout = ClientTimeout(total=300, sock_read=300)
 
     if is_stream:
-        # Stream response back to client while capturing for logging
         async with session.request(
             request.method, upstream_url,
             headers=fwd_headers, data=req_body,
             timeout=timeout,
         ) as upstream_resp:
-            elapsed_ms = (time.monotonic() - t0) * 1000
-
             resp_headers = {
                 k: v for k, v in upstream_resp.headers.items()
                 if k.lower() not in HOP_BY_HOP
@@ -202,17 +408,26 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             async for chunk in upstream_resp.content.iter_any():
                 chunks.append(chunk)
                 await response.write(chunk)
+                if not quiet:
+                    et, data = _parse_sse_chunk(chunk)
+                    if et and data:
+                        if et == "response.reasoning_text.delta":
+                            delta = data.get("delta", "")
+                            if delta:
+                                _log_human(delta, "italic")
+                        elif et == "response.output_text.delta":
+                            delta = data.get("delta", "")
+                            if delta:
+                                _log_human(delta, "normal")
 
             await response.write_eof()
 
-            if not quiet:
-                full_body = b"".join(chunks)
-                elapsed_ms = (time.monotonic() - t0) * 1000
-                log_response(provider, upstream_resp.status, dict(upstream_resp.headers), full_body, elapsed_ms)
+            full_body = b"".join(chunks)
+            elapsed_ms = (time.monotonic() - t0) * 1000
+            log_response(provider, upstream_resp.status, dict(upstream_resp.headers), full_body, elapsed_ms, detail_stream)
 
             return response
     else:
-        # Non-streaming: read full response then forward
         async with session.request(
             request.method, upstream_url,
             headers=fwd_headers, data=req_body,
@@ -221,8 +436,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             resp_body = await upstream_resp.read()
             elapsed_ms = (time.monotonic() - t0) * 1000
 
-            if not quiet:
-                log_response(provider, upstream_resp.status, dict(upstream_resp.headers), resp_body, elapsed_ms)
+            log_response(provider, upstream_resp.status, dict(upstream_resp.headers), resp_body, elapsed_ms, detail_stream)
 
             resp_headers = {
                 k: v for k, v in upstream_resp.headers.items()
@@ -248,11 +462,16 @@ async def on_cleanup(app: web.Application) -> None:
     await app["session"].close()
 
 
-def make_app(providers: dict[str, str], quiet: bool) -> web.Application:
-    """Build the aiohttp Application. Used by main() and by tests."""
+def make_app(providers: dict[str, str], quiet: bool, detail_stream=None, log_dir=None) -> web.Application:
+    """Build the aiohttp Application. Used by main() and by tests.
+    detail_stream: where the detailed JSON log goes (open file, or None for stdout).
+    log_dir: parent directory for per-session state files (or None to disable).
+    """
     app = web.Application()
     app["providers"] = providers
     app["quiet"] = quiet
+    app["detail_stream"] = detail_stream
+    app["log_dir"] = log_dir
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     app.router.add_route("*", "/{path_info:.*}", handle)
@@ -262,28 +481,6 @@ def make_app(providers: dict[str, str], quiet: bool) -> web.Application:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-
-class _TeeWriter:
-    """File-like wrapper that writes to multiple streams (stdout + log file)."""
-
-    def __init__(self, *streams) -> None:
-        self._streams = streams
-
-    def write(self, data) -> int:
-        for s in self._streams:
-            try:
-                s.write(data)
-            except Exception:
-                pass
-        return len(data)
-
-    def flush(self) -> None:
-        for s in self._streams:
-            try:
-                s.flush()
-            except Exception:
-                pass
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -349,13 +546,40 @@ def main() -> None:
         print("=========================================")
         print()
 
-        app = make_app(providers, args.quiet)
+        app = make_app(
+            providers,
+            args.quiet,
+            detail_stream=log_file,
+            log_dir=Path(args.log_dir) if log_file else None,
+        )
         web.run_app(app, host="127.0.0.1", port=args.port, print=None)
     finally:
         sys.stdout = original_stdout
         sys.stderr = original_stderr
         if log_file:
             log_file.close()
+
+
+class _TeeWriter:
+    """File-like wrapper that writes to multiple streams (stdout + log file)."""
+
+    def __init__(self, *streams) -> None:
+        self._streams = streams
+
+    def write(self, data) -> int:
+        for s in self._streams:
+            try:
+                s.write(data)
+            except Exception:
+                pass
+        return len(data)
+
+    def flush(self) -> None:
+        for s in self._streams:
+            try:
+                s.flush()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
