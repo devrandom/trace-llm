@@ -16,6 +16,14 @@ from trace_llm import make_app
 # ---------- Fake upstream ----------
 
 
+class _DiscardStream:
+    """File-like sink for the detailed JSON log in tests where capsys is
+    used to capture the human-oriented stdout only."""
+
+    def write(self, _): pass
+    def flush(self): pass
+
+
 class FakeUpstream:
     """Records every request and returns canned (optionally streaming) responses."""
 
@@ -52,16 +60,29 @@ class FakeUpstream:
 
 
 @pytest.fixture
-async def running_proxy() -> AsyncIterator[Callable[..., tuple[str, FakeUpstream]]]:
-    """Factory that starts a (proxy, upstream) pair and tears both down at the end."""
+async def running_proxy(tmp_path) -> AsyncIterator[Callable[..., tuple[str, FakeUpstream]]]:
+    """Factory that starts a (proxy, upstream) pair and tears both down at the end.
+
+    Optional kwargs:
+      stream_chunks: list of bytes to stream from the fake upstream.
+      log_dir: directory for per-session state files (defaults to a fresh tmp_path).
+      detail_stream: file-like for the detailed JSON log (defaults to stdout).
+    """
     started: list[tuple[TestServer, TestServer]] = []
 
-    async def _start(stream_chunks: list[bytes] | None = None) -> tuple[str, FakeUpstream]:
+    async def _start(
+        stream_chunks: list[bytes] | None = None,
+        log_dir=None,
+        detail_stream=None,
+    ) -> tuple[str, FakeUpstream]:
         upstream = FakeUpstream(stream_chunks=stream_chunks)
         up_srv = TestServer(upstream.app)
         await up_srv.start_server()
         proxy_app = make_app(
-            {"echo": f"http://{up_srv.host}:{up_srv.port}"}, quiet=False
+            {"echo": f"http://{up_srv.host}:{up_srv.port}"},
+            quiet=False,
+            log_dir=log_dir if log_dir is not None else tmp_path,
+            detail_stream=detail_stream,
         )
         proxy_srv = TestServer(proxy_app)
         await proxy_srv.start_server()
@@ -179,3 +200,145 @@ async def test_streaming_sse_deltas_concatenate_without_per_chunk_newlines(
     # The human output should contain "Hello, world!" as one continuous string
     # (not broken onto multiple lines by per-delta newlines).
     assert "Hello, world!" in out
+
+
+async def test_system_tools_shown_on_first_turn(
+    running_proxy, capsys, monkeypatch
+):
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    proxy_url, upstream = await running_proxy(detail_stream=_DiscardStream())
+    async with ClientSession() as c:
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": "You are a coding agent.",
+                "tools": [
+                    {"name": "exec_command"},
+                    {"name": "view_image"},
+                ],
+                "input": [
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "hi"}
+                    ]},
+                ],
+                "client_metadata": {"session_id": "s1", "turn_id": "t1"},
+            },
+        )
+    out = capsys.readouterr().out
+    assert "system:" in out
+    assert "You are a coding agent." in out
+    assert "tools:" in out
+    assert "exec_command" in out
+    assert "view_image" in out
+
+
+async def test_system_tools_omitted_when_unchanged(
+    running_proxy, capsys, monkeypatch
+):
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    proxy_url, upstream = await running_proxy(detail_stream=_DiscardStream())
+    body = {
+        "instructions": "You are a coding agent.",
+        "tools": [{"name": "exec_command"}],
+        "input": [
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "turn 1"}
+            ]},
+        ],
+        "client_metadata": {"session_id": "s2", "turn_id": "t1"},
+    }
+    async with ClientSession() as c:
+        # Turn 1 — system/tools emitted.
+        await c.post(f"{proxy_url}/echo/v1/messages", json=body)
+        first_out = capsys.readouterr().out
+        # Turn 2 — same instructions/tools. Only the user delta should appear.
+        body2 = dict(body)
+        body2["input"] = body["input"] + [
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "turn 2"}
+            ]},
+        ]
+        body2["client_metadata"] = {"session_id": "s2", "turn_id": "t2"}
+        await c.post(f"{proxy_url}/echo/v1/messages", json=body2)
+        second_out = capsys.readouterr().out
+
+    assert "system:" in first_out
+    assert "tools:" in first_out
+    # Turn 2 must NOT re-emit system or tools (signature unchanged).
+    assert "system:" not in second_out
+    assert "tools:" not in second_out
+    # But turn 2's user message should still show.
+    assert "turn 2" in second_out
+
+
+async def test_system_tools_reemitted_when_changed(
+    running_proxy, capsys, monkeypatch
+):
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    proxy_url, upstream = await running_proxy(detail_stream=_DiscardStream())
+    async with ClientSession() as c:
+        # Turn 1 — initial system/tools.
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": "You are a coding agent.",
+                "tools": [{"name": "exec_command"}],
+                "input": [{"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "first"}
+                ]}],
+                "client_metadata": {"session_id": "s3", "turn_id": "t1"},
+            },
+        )
+        first_out = capsys.readouterr().out
+        # Turn 2 — same conversation, but client swaps in a new tool.
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": "You are a coding agent.",
+                "tools": [
+                    {"name": "exec_command"},
+                    {"name": "view_image"},
+                ],
+                "input": [{"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "first"}
+                ]}, {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "second"}
+                ]}],
+                "client_metadata": {"session_id": "s3", "turn_id": "t2"},
+            },
+        )
+        second_out = capsys.readouterr().out
+
+    assert "system:" in first_out
+    # New tool shows up because the tools list changed.
+    assert "view_image" in second_out
+    assert "tools:" in second_out
+
+
+async def test_long_system_prompt_is_trimmed_with_count(
+    running_proxy, capsys, monkeypatch
+):
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    proxy_url, upstream = await running_proxy(detail_stream=_DiscardStream())
+    long_prompt = "x" * 600
+    async with ClientSession() as c:
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": long_prompt,
+                "tools": [],
+                "input": [{"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "hi"}
+                ]}],
+                "client_metadata": {"session_id": "s4", "turn_id": "t1"},
+            },
+        )
+    out = capsys.readouterr().out
+    assert "system:" in out
+    assert "trimmed" in out
+    # The display string itself should not contain the full prompt.
+    assert long_prompt not in out

@@ -194,6 +194,24 @@ def _hash_input_item(item) -> str:
     canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
+def _system_signature(parsed_body: dict | None) -> str:
+    """Canonical JSON of the static system context (instructions + tools), used
+    to detect mid-conversation changes (e.g. a system prompt tweak or a tool
+    added by the client). Tools are sorted by name so a reorder by the client
+    doesn't trigger a spurious "system changed" emission. Returns "" when the
+    body isn't a dict."""
+    if not isinstance(parsed_body, dict):
+        return ""
+    tools = parsed_body.get("tools", [])
+    if isinstance(tools, list):
+        sortable = [t for t in tools if isinstance(t, dict)]
+        # Sort by name when present so tool order doesn't perturb the signature.
+        tools = sorted(sortable, key=lambda t: t.get("name", ""))
+    return json.dumps({
+        "instructions": parsed_body.get("instructions", ""),
+        "tools": tools,
+    }, sort_keys=True, ensure_ascii=False)
+
 
 def session_id_for(body, headers) -> str | None:
     """Extract the Codex session ID. Looks at body['client_metadata']['session_id']
@@ -220,19 +238,27 @@ def _session_state_path(log_dir: Path, session_id: str) -> Path:
 
 
 def _load_session_state(log_dir, session_id: str) -> dict:
-    """Load the last seen input[] for this session. Missing file → empty state."""
+    """Load the last seen state for this session. Missing file → empty state.
+
+    Returns a dict that may contain `input_hashes` (list[str]) and
+    `system_signature` (str). Missing keys default to safe empty values; an
+    unreadable or malformed file also defaults to empty state."""
     path = _session_state_path(log_dir, session_id)
     if not path.is_file():
-        return {"input_hashes": []}
+        return {"input_hashes": [], "system_signature": ""}
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
-            return {"input_hashes": []}
+            return {"input_hashes": [], "system_signature": ""}
         hashes = data.get("input_hashes", [])
-        return {"input_hashes": hashes if isinstance(hashes, list) else []}
+        sig = data.get("system_signature", "")
+        return {
+            "input_hashes": hashes if isinstance(hashes, list) else [],
+            "system_signature": sig if isinstance(sig, str) else "",
+        }
     except (OSError, json.JSONDecodeError):
-        return {"input_hashes": []}
+        return {"input_hashes": [], "system_signature": ""}
 
 
 def _save_session_state(log_dir, session_id: str, state: dict) -> None:
@@ -296,6 +322,18 @@ def _extract_user_text(item) -> str:
                 parts.append(str(c.get("text", "")))
         return "\n".join(parts)
     return ""
+
+def _trim_to_line(text: str, max_chars: int = 200) -> tuple[str, int]:
+    """Flatten whitespace and trim text to fit on a single line.
+
+    Returns (display, trimmed_chars). `trimmed_chars` is the number of characters
+    dropped from the flattened string beyond `max_chars`. When the input fits,
+    `trimmed_chars` is 0.
+    """
+    flat = " ".join(text.split())
+    if len(flat) <= max_chars:
+        return flat, 0
+    return flat[:max_chars].rstrip() + "...", len(flat) - max_chars
 
 
 def _parse_sse_chunk(chunk: bytes) -> list[tuple[str, dict | None]]:
@@ -376,6 +414,30 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             delta_items, backtrack_chars = _compute_delta(prev_hashes, new_items)
             if backtrack_chars:
                 _log_human(f"⚠ backtrack: {backtrack_chars} chars changed in earlier context", "red")
+            # Surface the static system context (`instructions` + `tools`).
+            # Both live at the top level of the Responses request body, never
+            # in `input`, so they'd otherwise never reach stdout. Emit whenever
+            # the signature changes from the previous turn (so a mid-conversation
+            # tweak to the system prompt or tool list is still surfaced).
+            prev_sig = state.get("system_signature", "")
+            new_sig = _system_signature(parsed_body)
+            if new_sig != prev_sig:
+                instructions = (parsed_body or {}).get("instructions") if isinstance(parsed_body, dict) else None
+                if isinstance(instructions, str) and instructions.strip():
+                    display, trimmed = _trim_to_line(instructions)
+                    suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
+                    _log_human(f"system:{suffix}\n{display}", "italic")
+                tools = (parsed_body or {}).get("tools") if isinstance(parsed_body, dict) else None
+                if isinstance(tools, list) and tools:
+                    names = [
+                        t.get("name") for t in tools
+                        if isinstance(t, dict) and isinstance(t.get("name"), str)
+                    ]
+                    joined = ", ".join(names) if names else f"{len(tools)} tool definitions"
+                    display, trimmed = _trim_to_line(joined)
+                    base = f" ({len(tools)} tools)"
+                    suffix = base + (f", trimmed {trimmed} chars" if trimmed else "")
+                    _log_human(f"tools:{suffix}\n{display}", "italic")
             # Emit the last user message in the delta in bold (the new "client → agent").
             for item in reversed(delta_items):
                 txt = _extract_user_text(item)
@@ -388,6 +450,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                 _save_session_state(log_dir, sid, {
                     "input_hashes": [_hash_input_item(i) for i in new_items],
                     "last_turn_id": turn_id,
+                    "system_signature": new_sig,
                 })
 
     t0 = time.monotonic()

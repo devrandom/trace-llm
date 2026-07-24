@@ -11,6 +11,8 @@ from trace_llm import (
     _format_human,
     _hash_input_item,
     _parse_sse_chunk,
+    _system_signature,
+    _trim_to_line,
     session_id_for,
 )
 
@@ -116,6 +118,83 @@ class TestExtractUserText:
 
     def test_non_dict_returns_empty(self):
         assert _extract_user_text("not a dict") == ""
+
+
+# ---------- _trim_to_line ----------
+
+
+class TestTrimToLine:
+    def test_short_text_returns_unchanged(self):
+        display, trimmed = _trim_to_line("hello world")
+        assert display == "hello world"
+        assert trimmed == 0
+
+    def test_long_text_trims_with_count(self):
+        long = "x" * 500
+        display, trimmed = _trim_to_line(long, max_chars=200)
+        assert display.endswith("...")
+        assert len(display) <= 203  # 200 + "..."
+        assert trimmed == 300
+
+    def test_flattens_whitespace(self):
+        text = "  line1\n\nline2\t\tline3   "
+        display, trimmed = _trim_to_line(text)
+        assert display == "line1 line2 line3"
+        assert trimmed == 0
+
+    def test_exact_boundary_no_trim(self):
+        text = "x" * 200
+        display, trimmed = _trim_to_line(text, max_chars=200)
+        assert display == text
+        assert trimmed == 0
+
+    def test_one_over_boundary_trims_one(self):
+        text = "x" * 201
+        display, trimmed = _trim_to_line(text, max_chars=200)
+        assert display.startswith("x" * 200)
+        assert display.endswith("...")
+        assert trimmed == 1
+
+
+# ---------- _system_signature ----------
+
+
+class TestSystemSignature:
+    def test_non_dict_returns_empty(self):
+        assert _system_signature(None) == ""
+        assert _system_signature("not a dict") == ""
+
+    def test_empty_body_returns_canonical_empty(self):
+        # An empty dict still has a stable signature ({"instructions": "", "tools": []})
+        # — this lets the proxy detect whether the system context is actually present.
+        sig = _system_signature({})
+        assert json.loads(sig) == {"instructions": "", "tools": []}
+
+    def test_same_signature_across_extra_keys(self):
+        # Only instructions and tools matter; other top-level keys are ignored.
+        a = {"instructions": "x", "tools": [{"name": "a"}], "model": "m1"}
+        b = {"instructions": "x", "tools": [{"name": "a"}], "model": "m2"}
+        assert _system_signature(a) == _system_signature(b)
+
+    def test_same_instructions_same_signature(self):
+        a = {"instructions": "You are a helper.", "tools": []}
+        b = {"instructions": "You are a helper.", "tools": [], "model": "x"}
+        assert _system_signature(a) == _system_signature(b)
+
+    def test_different_instructions_different_signature(self):
+        a = {"instructions": "v1"}
+        b = {"instructions": "v2"}
+        assert _system_signature(a) != _system_signature(b)
+
+    def test_different_tools_different_signature(self):
+        a = {"tools": [{"name": "exec_command"}]}
+        b = {"tools": [{"name": "exec_command"}, {"name": "view_image"}]}
+        assert _system_signature(a) != _system_signature(b)
+
+    def test_tool_order_does_not_matter(self):
+        a = {"tools": [{"name": "a"}, {"name": "b"}]}
+        b = {"tools": [{"name": "b"}, {"name": "a"}]}
+        assert _system_signature(a) == _system_signature(b)
 
 
 # ---------- _parse_sse_chunk ----------
