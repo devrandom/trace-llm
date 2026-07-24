@@ -124,33 +124,41 @@ class TestExtractUserText:
 class TestParseSseChunk:
     def test_reasoning_delta(self):
         chunk = b"event: response.reasoning_text.delta\ndata: {\"delta\":\"thinking...\"}\n\n"
-        et, data = _parse_sse_chunk(chunk)
-        assert et == "response.reasoning_text.delta"
-        assert data == {"delta": "thinking..."}
+        events = _parse_sse_chunk(chunk)
+        assert events == [("response.reasoning_text.delta", {"delta": "thinking..."})]
 
     def test_output_text_delta(self):
         chunk = b"event: response.output_text.delta\ndata: {\"delta\":\"Hello\"}\n\n"
-        et, data = _parse_sse_chunk(chunk)
-        assert et == "response.output_text.delta"
-        assert data == {"delta": "Hello"}
+        events = _parse_sse_chunk(chunk)
+        assert events == [("response.output_text.delta", {"delta": "Hello"})]
 
     def test_done_sentinel(self):
         chunk = b"event: response.completed\ndata: [DONE]\n\n"
-        et, data = _parse_sse_chunk(chunk)
-        assert et == "response.completed"
-        assert data is None
+        events = _parse_sse_chunk(chunk)
+        assert events == [("response.completed", None)]
 
     def test_garbage_data_returns_none_for_data(self):
         chunk = b"event: response.output_text.delta\ndata: not-json\n\n"
-        et, data = _parse_sse_chunk(chunk)
-        assert et == "response.output_text.delta"
-        assert data is None
+        events = _parse_sse_chunk(chunk)
+        assert events == [("response.output_text.delta", None)]
 
-    def test_incomplete_chunk_returns_none(self):
+    def test_incomplete_chunk_returns_empty(self):
         chunk = b"event: response.output_text.delta\n"
-        et, data = _parse_sse_chunk(chunk)
-        assert et is None
-        assert data is None
+        events = _parse_sse_chunk(chunk)
+        assert events == []
+
+    def test_multiple_events_in_one_chunk(self):
+        chunk = (
+            b"event: response.output_text.delta\ndata: {\"delta\":\"a\"}\n\n"
+            b"event: response.output_text.delta\ndata: {\"delta\":\"b\"}\n\n"
+            b"event: response.completed\ndata: [DONE]\n\n"
+        )
+        events = _parse_sse_chunk(chunk)
+        assert events == [
+            ("response.output_text.delta", {"delta": "a"}),
+            ("response.output_text.delta", {"delta": "b"}),
+            ("response.completed", None),
+        ]
 
 
 # ---------- _format_human ----------

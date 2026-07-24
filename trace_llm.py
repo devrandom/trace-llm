@@ -180,9 +180,12 @@ def _format_human(text: str, style: str) -> str:
     return text
 
 
-def _log_human(text: str, style: str = "normal") -> None:
-    """Write human-oriented text to the real stdout (not the detailed log file)."""
-    print(_format_human(text, style), file=_real_stdout(), flush=True)
+def _log_human(text: str, style: str = "normal", end: str = "\n") -> None:
+    """Write human-oriented text to the real stdout (not the detailed log file).
+    Pass end="" for continuous streaming output (e.g. SSE text deltas); the
+    caller is responsible for emitting a final newline after the stream ends.
+    """
+    print(_format_human(text, style), file=_real_stdout(), end=end, flush=True)
 
 
 def _hash_input_item(item) -> str:
@@ -295,29 +298,37 @@ def _extract_user_text(item) -> str:
     return ""
 
 
-def _parse_sse_chunk(chunk: bytes) -> tuple[str | None, dict | None]:
-    """Parse one SSE chunk. Returns (event_type, data_dict) or (None, None).
-    Chunks may split mid-event; incomplete events return (None, None).
+def _parse_sse_chunk(chunk: bytes) -> list[tuple[str, dict | None]]:
+    """Parse SSE events from a chunk. Returns a list of (event_type, data_dict)
+    tuples, one per complete event found in the chunk. Chunks may carry multiple
+    events (when the upstream flushes them together) or partial events (when
+    the read splits mid-event); partials are dropped, multiples are all yielded.
+    A `[DONE]` data payload yields (event_type, None).
     """
     try:
         text = chunk.decode("utf-8", errors="replace")
     except Exception:
-        return None, None
-    event_type = None
-    data_str = None
+        return []
+    events: list[tuple[str, dict | None]] = []
+    event_type: str | None = None
+    data_str: str | None = None
     for line in text.splitlines():
         if line.startswith("event: "):
             event_type = line[len("event: "):].strip()
         elif line.startswith("data: "):
             data_str = line[len("data: "):].strip()
-    if event_type is None or data_str is None:
-        return None, None
-    if data_str == "[DONE]":
-        return event_type, None
-    try:
-        return event_type, json.loads(data_str)
-    except json.JSONDecodeError:
-        return event_type, None
+        elif line == "" and event_type is not None:
+            # Blank line ends an event.
+            if data_str == "[DONE]" or data_str is None:
+                events.append((event_type, None))
+            else:
+                try:
+                    events.append((event_type, json.loads(data_str)))
+                except json.JSONDecodeError:
+                    events.append((event_type, None))
+            event_type = None
+            data_str = None
+    return events
 
 
 async def handle(request: web.Request) -> web.Response | web.StreamResponse:
@@ -405,22 +416,32 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             await response.prepare(request)
 
             chunks: list[bytes] = []
+            prev_human_event: str | None = None
             async for chunk in upstream_resp.content.iter_any():
                 chunks.append(chunk)
                 await response.write(chunk)
                 if not quiet:
-                    et, data = _parse_sse_chunk(chunk)
-                    if et and data:
+                    for et, data in _parse_sse_chunk(chunk):
+                        human_event: str | None = None
+                        style = "normal"
                         if et == "response.reasoning_text.delta":
-                            delta = data.get("delta", "")
-                            if delta:
-                                _log_human(delta, "italic")
+                            human_event = "reasoning"
+                            style = "italic"
                         elif et == "response.output_text.delta":
+                            human_event = "output"
+                            style = "normal"
+                        if human_event and human_event != prev_human_event:
+                            _log_human("", end="\n")
+                        if isinstance(data, dict):
                             delta = data.get("delta", "")
                             if delta:
-                                _log_human(delta, "normal")
+                                _log_human(delta, style, end="")
+                        if human_event:
+                            prev_human_event = human_event
 
             await response.write_eof()
+            if not quiet:
+                _log_human("", end="\n")
 
             full_body = b"".join(chunks)
             elapsed_ms = (time.monotonic() - t0) * 1000

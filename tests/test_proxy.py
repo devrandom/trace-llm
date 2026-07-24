@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import AsyncIterator, Callable
 
 import pytest
@@ -146,3 +147,35 @@ async def test_hop_by_hop_headers_not_forwarded(running_proxy):
     fwd = {k.lower() for k in upstream.received[0]["headers"]}
     assert "connection" not in fwd
     assert "x-custom" in fwd
+
+
+async def test_streaming_sse_deltas_concatenate_without_per_chunk_newlines(
+    running_proxy, capsys, monkeypatch
+):
+    """SSE text deltas from the upstream should be concatenated on stdout,
+    not broken onto a new line per chunk."""
+    import trace_llm as t
+    # _log_human writes to sys.__stdout__, which capsys doesn't capture.
+    # Stub _real_stdout to return sys.stdout so the human output is captured.
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    sse_chunks = [
+        b'event: response.output_text.delta\ndata: {"delta":"Hello"}\n\n',
+        b'event: response.output_text.delta\ndata: {"delta":", "}\n\n',
+        b'event: response.output_text.delta\ndata: {"delta":"world"}\n\n',
+        b'event: response.output_text.delta\ndata: {"delta":"!"}\n\n',
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(stream_chunks=sse_chunks)
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    body = await r.read()
+    assert body == b"".join(sse_chunks)
+    out = capsys.readouterr().out
+    print(f"DEBUG captured out: {out!r}", file=sys.stderr)
+    # The human output should contain "Hello, world!" as one continuous string
+    # (not broken onto multiple lines by per-delta newlines).
+    assert "Hello, world!" in out
