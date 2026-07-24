@@ -202,6 +202,137 @@ async def test_streaming_sse_deltas_concatenate_without_per_chunk_newlines(
     assert "Hello, world!" in out
 
 
+async def test_function_call_arguments_done_shows_tool_call_line(
+    running_proxy, capsys, monkeypatch
+):
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    sse_chunks = [
+        b'event: response.function_call_arguments.delta\n'
+        b'data: {"delta":"{\\"cmd\\":\\"ls -la\\"}","item_id":"abc"}\n\n',
+        b'event: response.function_call_arguments.done\n'
+        b'data: {"arguments":"{\\"cmd\\":\\"ls -la\\"}","item_id":"abc",'
+        b'"name":"exec_command"}\n\n',
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(stream_chunks=sse_chunks)
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    await r.read()
+    out = capsys.readouterr().out
+    assert "tool call (exec_command):" in out
+    assert '{"cmd":"ls -la"}' in out
+
+
+async def test_function_call_done_without_deltas_uses_arguments_field(
+    running_proxy, capsys, monkeypatch
+):
+    """If the upstream only emits `done` (no per-character deltas), the
+    proxy should still display the call using the `arguments` field on `done`."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    sse_chunks = [
+        b'event: response.function_call_arguments.done\n'
+        b'data: {"arguments":"{\\"path\\":\\"/tmp\\"}","item_id":"x",'
+        b'"name":"view_image"}\n\n',
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(stream_chunks=sse_chunks)
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    await r.read()
+    out = capsys.readouterr().out
+    assert "tool call (view_image):" in out
+    assert '{"path":"/tmp"}' in out
+
+
+async def test_parallel_function_calls_each_get_their_own_line(
+    running_proxy, capsys, monkeypatch
+):
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    sse_chunks = [
+        b'event: response.function_call_arguments.done\n'
+        b'data: {"arguments":"{\\"a\\":1}","item_id":"id1","name":"tool_a"}\n\n',
+        b'event: response.function_call_arguments.done\n'
+        b'data: {"arguments":"{\\"b\\":2}","item_id":"id2","name":"tool_b"}\n\n',
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(stream_chunks=sse_chunks)
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    await r.read()
+    out = capsys.readouterr().out
+    assert "tool call (tool_a):" in out
+    assert "tool call (tool_b):" in out
+    assert '{"a":1}' in out
+    assert '{"b":2}' in out
+
+
+async def test_function_call_after_text_gets_transition_newline(
+    running_proxy, capsys, monkeypatch
+):
+    """A reasoning→output→tool_call sequence should produce three distinct
+    lines on stdout, separated by newlines."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    sse_chunks = [
+        b'event: response.reasoning_text.delta\ndata: {"delta":"thinking"}\n\n',
+        b'event: response.output_text.delta\ndata: {"delta":"answering"}\n\n',
+        b'event: response.function_call_arguments.done\n'
+        b'data: {"arguments":"{}","item_id":"z","name":"noop"}\n\n',
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(stream_chunks=sse_chunks)
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    await r.read()
+    out = capsys.readouterr().out
+    assert "thinking" in out
+    assert "answering" in out
+    assert "tool call (noop):" in out
+
+
+async def test_long_tool_call_arguments_are_trimmed_with_count(
+    running_proxy, capsys, monkeypatch
+):
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    long_args = "x" * 500
+    sse_chunks = [
+        b'event: response.function_call_arguments.done\n'
+        + f'data: {{"arguments":"{long_args}","item_id":"long","name":"big"}}\n\n'.encode(),
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=sse_chunks, detail_stream=_DiscardStream()
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    await r.read()
+    out = capsys.readouterr().out
+    assert "tool call (big):" in out
+    assert "trimmed" in out
+    # The display shouldn't carry the full 500-char payload.
+    assert long_args not in out
+
+
 async def test_system_tools_shown_on_first_turn(
     running_proxy, capsys, monkeypatch
 ):

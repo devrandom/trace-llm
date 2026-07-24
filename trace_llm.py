@@ -480,6 +480,12 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
 
             chunks: list[bytes] = []
             prev_human_event: str | None = None
+            # Buffer for in-flight function call arguments, keyed by the
+            # upstream's item_id. `response.function_call_arguments.done` is the
+            # event that carries the tool name; the deltas carry partial JSON
+            # strings of the arguments. We accumulate deltas as a fallback in
+            # case the `done` event omits `arguments`.
+            pending_calls: dict[str, str] = {}
             async for chunk in upstream_resp.content.iter_any():
                 chunks.append(chunk)
                 await response.write(chunk)
@@ -487,15 +493,45 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                     for et, data in _parse_sse_chunk(chunk):
                         human_event: str | None = None
                         style = "normal"
+                        emit_delta = False
                         if et == "response.reasoning_text.delta":
                             human_event = "reasoning"
                             style = "italic"
+                            emit_delta = True
                         elif et == "response.output_text.delta":
                             human_event = "output"
                             style = "normal"
+                            emit_delta = True
+                        elif et == "response.function_call_arguments.delta":
+                            if isinstance(data, dict):
+                                item_id = data.get("item_id", "")
+                                delta_str = data.get("delta", "")
+                                if item_id and isinstance(delta_str, str):
+                                    pending_calls[item_id] = (
+                                        pending_calls.get(item_id, "") + delta_str
+                                    )
+                        elif et == "response.function_call_arguments.done":
+                            if isinstance(data, dict):
+                                name = data.get("name", "?")
+                                item_id = data.get("item_id", "")
+                                args = (
+                                    data.get("arguments")
+                                    if isinstance(data.get("arguments"), str)
+                                    else pending_calls.get(item_id, "")
+                                )
+                                if prev_human_event is not None:
+                                    _log_human("", end="\n")
+                                display, trimmed = _trim_to_line(args)
+                                suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
+                                _log_human(
+                                    f"tool call ({name}):{suffix}\n{display}",
+                                    "italic",
+                                )
+                                pending_calls.pop(item_id, None)
+                                human_event = "tool_call"
                         if human_event and human_event != prev_human_event:
                             _log_human("", end="\n")
-                        if isinstance(data, dict):
+                        if emit_delta and isinstance(data, dict):
                             delta = data.get("delta", "")
                             if delta:
                                 _log_human(delta, style, end="")
