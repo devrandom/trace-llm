@@ -7,7 +7,7 @@ import pytest
 
 from trace_llm import (
     _compute_delta,
-    _extract_user_text,
+    _extract_turn_items,
     _format_human,
     _hash_input_item,
     _parse_sse_chunk,
@@ -101,23 +101,59 @@ class TestHashInputItem:
         assert _hash_input_item(a) != _hash_input_item(b)
 
 
-# ---------- _extract_user_text ----------
+# ---------- _extract_turn_items ----------
 
 
-class TestExtractUserText:
+class TestExtractTurnItems:
     def test_string_content(self):
-        assert _extract_user_text({"content": "hi"}) == "hi"
+        assert _extract_turn_items({"content": "hi"}) == [("client → agent:", "hi", "bold")]
 
     def test_list_content_with_input_text(self):
         item = {"content": [{"type": "input_text", "text": "hello"}, {"type": "input_text", "text": "world"}]}
-        assert _extract_user_text(item) == "hello\nworld"
+        assert _extract_turn_items(item) == [("client → agent:", "hello\nworld", "bold")]
 
     def test_non_text_content_ignored(self):
         item = {"content": [{"type": "image", "url": "x"}, {"type": "input_text", "text": "ok"}]}
-        assert _extract_user_text(item) == "ok"
+        assert _extract_turn_items(item) == [("client → agent:", "ok", "bold")]
 
     def test_non_dict_returns_empty(self):
-        assert _extract_user_text("not a dict") == ""
+        assert _extract_turn_items("not a dict") == []
+
+    def test_function_call_output_surfaces_as_tool_result(self):
+        item = {"type": "function_call_output", "call_id": "abc", "output": "ls output"}
+        assert _extract_turn_items(item) == [("client tool result:", "ls output", "bold_italic")]
+
+    def test_function_call_output_is_trimmed_with_count(self):
+        """Big tool results are trimmed at 200 chars via _trim_to_line,
+        same as the system prompt and tool-call args, so a `cat` of a
+        large file doesn't flood stdout."""
+        long_output = "x" * 500
+        item = {"type": "function_call_output", "call_id": "abc", "output": long_output}
+        result = _extract_turn_items(item)
+        assert len(result) == 1
+        prefix, display, style = result[0]
+        assert style == "bold_italic"
+        # The display is trimmed.
+        assert len(display) <= 203  # 200 chars + "..."
+        assert display.endswith("...")
+        # The prefix reports the trim count.
+        assert "(trimmed 300 chars)" in prefix
+
+    def test_short_function_call_output_not_trimmed(self):
+        item = {"type": "function_call_output", "call_id": "abc", "output": "short"}
+        result = _extract_turn_items(item)
+        prefix, display, _ = result[0]
+        assert prefix == "client tool result:"
+        assert display == "short"
+        assert "trimmed" not in prefix
+
+    def test_empty_function_call_output_skipped(self):
+        item = {"type": "function_call_output", "call_id": "abc", "output": ""}
+        assert _extract_turn_items(item) == []
+
+    def test_empty_content_skipped(self):
+        assert _extract_turn_items({"content": ""}) == []
+        assert _extract_turn_items({"content": []}) == []
 
 
 # ---------- _trim_to_line ----------

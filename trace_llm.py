@@ -173,7 +173,7 @@ def _is_human_tty() -> bool:
 
 def _format_human(text: str, style: str) -> str:
     """Wrap text with ANSI codes if stdout is a TTY; otherwise plain.
-    style ∈ {"bold", "italic", "normal", "red"}.
+    style ∈ {"bold", "italic", "bold_italic", "normal", "red"}.
     """
     if not _is_human_tty():
         return text
@@ -181,6 +181,8 @@ def _format_human(text: str, style: str) -> str:
         return f"{_ANSI_BOLD}{text}{_ANSI_RESET}"
     if style == "italic":
         return f"{_ANSI_ITALIC}{text}{_ANSI_RESET}"
+    if style == "bold_italic":
+        return f"{_ANSI_BOLD}{_ANSI_ITALIC}{text}{_ANSI_RESET}"
     if style == "red":
         return f"{_ANSI_RED}{text}{_ANSI_RESET}"
     return text
@@ -314,20 +316,38 @@ def _compute_delta(prev_hashes: list[str], new_items: list[dict]) -> tuple[list,
     return (list(new_items[prev_n:]) if new_n > prev_n else []), backtrack
 
 
-def _extract_user_text(item) -> str:
-    """Best-effort text extraction from an OpenAI Responses input item."""
+def _extract_turn_items(item) -> list[tuple[str, str, str]]:
+    """Best-effort extraction of human-visible (prefix, text, style) triples
+    from an OpenAI Responses input item, suitable for emitting as separate
+    lines on stdout. Returns [] for items we don't surface. Covers user
+    text messages AND tool results (`function_call_output`) so a turn with
+    only tool results still shows up. Tool results are styled bold_italic
+    to distinguish them visually from user text (bold) and trimmed via
+    `_trim_to_line` (same 200-char budget as the system prompt and tool
+    args) since a `cat` of a big file would otherwise flood stdout."""
     if not isinstance(item, dict):
-        return ""
+        return []
+    item_type = item.get("type", "")
+    if item_type == "function_call_output":
+        output = item.get("output", "")
+        if isinstance(output, str) and output:
+            display, trimmed = _trim_to_line(output)
+            suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
+            return [("client tool result:" + suffix, display, "bold_italic")]
+        return []
+    # Default: treat as a user message with a `content` field.
     content = item.get("content")
-    if isinstance(content, str):
-        return content
+    if isinstance(content, str) and content:
+        return [("client → agent:", content, "bold")]
     if isinstance(content, list):
         parts: list[str] = []
         for c in content:
             if isinstance(c, dict) and c.get("type") in ("input_text", "output_text", "text"):
                 parts.append(str(c.get("text", "")))
-        return "\n".join(parts)
-    return ""
+        joined = "\n".join(parts)
+        if joined:
+            return [("client → agent:", joined, "bold")]
+    return []
 
 def _trim_to_line(text: str, max_chars: int = 200) -> tuple[str, int]:
     """Flatten whitespace and trim text to fit on a single line.
@@ -481,12 +501,14 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                     # Tools list is small, only shown when the system context
                     # changes, and useful for debugging — never trim it.
                     _log_human(f"tools: ({len(tools)} tools)\n{joined}", "italic")
-            # Emit the last user message in the delta in bold (the new "client → agent").
-            for item in reversed(delta_items):
-                txt = _extract_user_text(item)
-                if txt:
-                    _log_human(f"client → agent:\n{txt}", "bold")
-                    break
+            # Surface every new input item in this turn — both user text
+            # (`client → agent:`, bold) and tool results (`client tool
+            # result:`, bold_italic), in chronological order. Showing only
+            # the last item left turns that were purely tool-result returns
+            # invisible.
+            for item in delta_items:
+                for prefix, txt, style in _extract_turn_items(item):
+                    _log_human(f"{prefix}\n{txt}", style)
             if log_dir:
                 meta = (parsed_body or {}).get("client_metadata") if isinstance(parsed_body, dict) else None
                 turn_id = meta.get("turn_id") if isinstance(meta, dict) else None

@@ -804,3 +804,108 @@ async def test_abort_message_reports_what_triggered_it(
     assert "event: response.output_text.delta" in out
     assert f"marker: {marker!r}" in out
     assert marker in out
+
+
+async def test_turn_surfaces_all_items_in_order(
+    running_proxy, capsys, monkeypatch
+):
+    """A turn can carry multiple new input items — a user message, a tool
+    result, another user message, etc. The proxy surfaces ALL of them in
+    chronological order, not just the last one. Tool results use the
+    `client tool result:` prefix so they're distinguishable from user
+    text (`client → agent:`)."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    proxy_url, upstream = await running_proxy(detail_stream=_DiscardStream())
+    async with ClientSession() as c:
+        # Turn 1 — user asks the model to do something.
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": "agent",
+                "tools": [],
+                "input": [{"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "first"}
+                ]}],
+                "client_metadata": {"session_id": "turn-surf", "turn_id": "t1"},
+            },
+        )
+        # Turn 2 — model produced a tool call; client returns the result
+        # AND a follow-up user message in the same turn.
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": "agent",
+                "tools": [],
+                "input": [
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "first"}
+                    ]},
+                    {"type": "function_call_output", "call_id": "c1",
+                     "output": "ls: file1 file2"},
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "now cat file1"}
+                    ]},
+                ],
+                "client_metadata": {"session_id": "turn-surf", "turn_id": "t2"},
+            },
+        )
+    out = capsys.readouterr().out
+    # All three items appear, in order.
+    assert "client → agent:" in out
+    assert "first" in out
+    assert "client tool result:" in out
+    assert "ls: file1 file2" in out
+    assert "now cat file1" in out
+    # Order check: tool result comes between the two user messages.
+    pos_first = out.find("first")
+    pos_tool = out.find("client tool result:")
+    pos_follow = out.find("now cat file1")
+    assert pos_first < pos_tool < pos_follow
+
+
+async def test_turn_with_only_tool_results_still_surfaces(
+    running_proxy, capsys, monkeypatch
+):
+    """A turn that's purely tool-result returns (no new user text) used to
+    produce no stdout output. Now the tool result is surfaced."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    proxy_url, upstream = await running_proxy(detail_stream=_DiscardStream())
+    async with ClientSession() as c:
+        # Turn 1 — establish context.
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": "agent",
+                "tools": [],
+                "input": [{"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "kickoff"}
+                ]}],
+                "client_metadata": {"session_id": "tool-only", "turn_id": "t1"},
+            },
+        )
+        first_out = capsys.readouterr().out
+        # Turn 2 — only a tool result, no new user text.
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": "agent",
+                "tools": [],
+                "input": [
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "kickoff"}
+                    ]},
+                    {"type": "function_call_output", "call_id": "c1",
+                     "output": "result payload"},
+                ],
+                "client_metadata": {"session_id": "tool-only", "turn_id": "t2"},
+            },
+        )
+        second_out = capsys.readouterr().out
+    # Turn 1 has the kickoff text; turn 2 has the tool result.
+    assert "kickoff" in first_out
+    assert "client tool result:" in second_out
+    assert "result payload" in second_out
+    # Turn 2 must NOT re-emit the kickoff (it's unchanged from turn 1).
+    assert second_out.count("client → agent:") == 0
