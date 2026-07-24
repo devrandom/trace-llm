@@ -561,21 +561,22 @@ async def test_tools_list_is_not_trimmed_even_when_long(
 async def test_abort_on_inline_tool_call_markup_in_output_text_delta(
     running_proxy, capsys, monkeypatch
 ):
-    """Inline `<cmd>` / `<invoke` / `</command>` markup in a streaming
-    output_text delta means the model leaked its raw function-call XML and
-    vLLM didn't parse it. The proxy closes the upstream, raises after
-    `prepare()` so aiohttp resets the transport (forcing the client to
-    retry), and warns on stdout. The chunk carrying the markup is never
-    forwarded or human-emitted; chunks before it are."""
+    """Inline raw function-call markup in a streaming output_text delta
+    means the model leaked its tool-call template and vLLM didn't parse it.
+    The proxy closes the upstream, raises after `prepare()` so aiohttp
+    resets the transport (forcing the client to retry), and warns on
+    stdout. The chunk carrying the markup is never forwarded or
+    human-emitted; chunks before it are."""
     import trace_llm as t
     monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
     safe_prefix = (
         b'event: response.output_text.delta\n'
         b'data: {"delta":"safe prefix","item_id":"o1"}\n\n'
     )
     bad = (
         b'event: response.output_text.delta\n'
-        b'data: {"delta":"<cmd>ls</command>","item_id":"o1"}\n\n'
+        b'data: {"delta":"' + marker.encode() + b'","item_id":"o1"}\n\n'
     )
     followup = (
         b'event: response.output_text.delta\n'
@@ -601,10 +602,10 @@ async def test_abort_on_inline_tool_call_markup_in_output_text_delta(
     assert "⚠ abort: upstream emitted inline tool-call markup" in out
     # The safe prefix was emitted before the abort.
     assert "safe prefix" in out
-    # The bad markup never reached stdout (we broke out before emitting).
-    assert "<cmd>" not in out
-    assert "</command>" not in out
-    # The followup was never emitted.
+    # The trigger report names the matched value; the bad chunk itself was
+    # not forwarded as a separate streaming event.
+    assert "matched value:" in out
+    # The followup chunk (sent after the bad one) is dropped, not emitted.
     assert "after abort" not in out
 
 
@@ -615,13 +616,14 @@ async def test_abort_on_inline_tool_call_markup_in_reasoning_text_delta(
     appear there too, not just in output_text."""
     import trace_llm as t
     monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
     safe = (
         b'event: response.reasoning_text.delta\n'
         b'data: {"delta":"thinking","item_id":"r1"}\n\n'
     )
     bad = (
         b'event: response.reasoning_text.delta\n'
-        b'data: {"delta":"<invoke name=\\"x\\">","item_id":"r1"}\n\n'
+        b'data: {"delta":"' + marker.encode() + b'","item_id":"r1"}\n\n'
     )
     proxy_url, upstream = await running_proxy(
         stream_chunks=[safe, bad],
@@ -640,7 +642,7 @@ async def test_abort_on_inline_tool_call_markup_in_reasoning_text_delta(
     out = capsys.readouterr().out
     assert "⚠ abort: upstream emitted inline tool-call markup" in out
     assert "thinking" in out
-    assert "<invoke" not in out
+    assert "matched value:" in out
 
 
 async def test_clean_stream_does_not_abort(
@@ -681,6 +683,7 @@ async def test_abort_on_inline_tool_call_markup_in_response_completed(
     not in any delta. The recursive walk must surface this and abort."""
     import trace_llm as t
     monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
     safe = (
         b'event: response.output_text.delta\n'
         b'data: {"delta":"all good","item_id":"o1"}\n\n'
@@ -690,7 +693,7 @@ async def test_abort_on_inline_tool_call_markup_in_response_completed(
         b'event: response.completed\n'
         b'data: {"response":{"id":"r1","output":[{"type":"message",'
         b'"content":[{"type":"output_text",'
-        b'"text":"<cmd>ls</command>"}]}]}}\n\n'
+        b'"text":"' + marker.encode() + b'"}]}]}}\n\n'
     )
     proxy_url, upstream = await running_proxy(
         stream_chunks=[safe, bad],
@@ -710,9 +713,8 @@ async def test_abort_on_inline_tool_call_markup_in_response_completed(
     assert "⚠ abort: upstream emitted inline tool-call markup" in out
     # The safe delta before the bad completed event is surfaced.
     assert "all good" in out
-    # The nested markup never reaches stdout.
-    assert "<cmd>" not in out
-    assert "</command>" not in out
+    # The nested markup is reported in the trigger report.
+    assert "matched value:" in out
 
 
 async def test_partial_progress_emitted_before_abort(
@@ -723,6 +725,7 @@ async def test_partial_progress_emitted_before_abort(
     went off template."""
     import trace_llm as t
     monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
     chunk_a = (
         b'event: response.output_text.delta\n'
         b'data: {"delta":"AAA","item_id":"o1"}\n\n'
@@ -733,7 +736,7 @@ async def test_partial_progress_emitted_before_abort(
     )
     chunk_c = (
         b'event: response.output_text.delta\n'
-        b'data: {"delta":"<cmd>bad</command>","item_id":"o1"}\n\n'
+        b'data: {"delta":"' + marker.encode() + b'","item_id":"o1"}\n\n'
     )
     chunk_d = (
         b'event: response.output_text.delta\n'
@@ -757,7 +760,47 @@ async def test_partial_progress_emitted_before_abort(
     # A and B were emitted before the abort.
     assert "AAA" in out
     assert "BBB" in out
-    # The bad chunk and the followup were not.
+    # The bad chunk and the followup were not emitted as streaming events.
     assert "DDD" not in out
-    assert "<cmd>" not in out
+    # The trigger report names what was matched.
+    assert "matched value:" in out
     assert "⚠ abort" in out
+
+
+async def test_abort_message_reports_what_triggered_it(
+    running_proxy, capsys, monkeypatch
+):
+    """The abort warning must report the event type, the matched marker,
+    and the matched value so the operator can tell deterministic leaks
+    from flaky ones."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
+    safe = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"hello","item_id":"o1"}\n\n'
+    )
+    bad = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"hello ' + marker.encode() + b' world","item_id":"o1"}\n\n'
+    )
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[safe, bad],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    # The trigger report includes the event type, the marker (as a Python
+    # repr so unusual characters are visible), and the matched value.
+    assert "event: response.output_text.delta" in out
+    assert f"marker: {marker!r}" in out
+    assert marker in out

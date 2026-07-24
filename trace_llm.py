@@ -155,7 +155,7 @@ _ANSI_RESET = "\033[0m"
 # Substrings that signal a model is leaking its raw function-call XML into a
 # text payload (reasoning or output) instead of emitting a proper
 # `response.function_call_arguments.done` event.
-_INLINE_TOOL_CALL_MARKERS = ("]<]minimax[>[<tool_call>")
+_INLINE_TOOL_CALL_MARKERS = ("]<]minimax[>[<tool_call>",)
 
 
 def _real_stdout():
@@ -389,6 +389,30 @@ def _data_contains_inline_tool_call(data: object) -> bool:
     return False
 
 
+def _find_inline_tool_call(data: object) -> tuple[str, str] | None:
+    """Walk `data` recursively and return (value, marker) for the first
+    string value that contains an inline tool-call marker, or None. Used
+    to report exactly what triggered an abort."""
+    if isinstance(data, str):
+        for m in _INLINE_TOOL_CALL_MARKERS:
+            if m in data:
+                return (data, m)
+        return None
+    if isinstance(data, dict):
+        for v in data.values():
+            r = _find_inline_tool_call(v)
+            if r is not None:
+                return r
+        return None
+    if isinstance(data, list):
+        for item in data:
+            r = _find_inline_tool_call(item)
+            if r is not None:
+                return r
+        return None
+    return None
+
+
 async def handle(request: web.Request) -> web.Response | web.StreamResponse:
     session: ClientSession = request.app["session"]
     quiet: bool = request.app["quiet"]
@@ -511,6 +535,9 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             # template, and vLLM doesn't parse it. Closing the upstream and
             # tearing down the client connection forces the client to retry.
             aborted = False
+            # Captured at abort time so the warning can show exactly what
+            # fired it — useful for telling deterministic leaks from flaky ones.
+            trigger: tuple[str, str, str] | None = None  # (event_type, value, marker)
             async for chunk in upstream_resp.content.iter_any():
                 if aborted:
                     chunks.append(chunk)
@@ -529,9 +556,13 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                     # surface — useful for seeing what the model produced
                     # before it went off template.
                     for et, data in events:
-                        if isinstance(data, dict) and _data_contains_inline_tool_call(data):
-                            aborted = True
-                            break
+                        if isinstance(data, dict):
+                            match = _find_inline_tool_call(data)
+                            if match is not None:
+                                value, marker = match
+                                trigger = (et, value, marker)
+                                aborted = True
+                                break
                         human_event: str | None = None
                         style = "normal"
                         emit_delta = False
@@ -590,17 +621,28 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                             prev_human_event = human_event
                 else:
                     for _et, data in events:
-                        if isinstance(data, dict) and _data_contains_inline_tool_call(data):
-                            aborted = True
-                            break
+                        if isinstance(data, dict):
+                            match = _find_inline_tool_call(data)
+                            if match is not None:
+                                value, marker = match
+                                trigger = (_et, value, marker)
+                                aborted = True
+                                break
                 if aborted:
                     chunks.append(chunk)
                     upstream_resp.close()
-                    if not quiet:
+                    if not quiet and trigger is not None:
+                        et, value, marker = trigger
+                        display, trimmed = _trim_to_line(value)
+                        suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
                         _log_human(
                             "⚠ abort: upstream emitted inline tool-call markup; client will retry",
                             "red",
                         )
+                        _log_human(f"  event: {et}", "red")
+                        _log_human(f"  marker: {marker!r}", "red")
+                        _log_human(f"  matched value:{suffix}", "red")
+                        _log_human(f"  {display}", "red")
                     break
                 chunks.append(chunk)
                 try:
