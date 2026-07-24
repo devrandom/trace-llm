@@ -2,6 +2,15 @@
 
 A multi-provider aiohttp reverse proxy for tracing LLM requests with path-based routing and logging.
 
+## Quickstart
+
+```bash
+uv sync                                              # install runtime + dev deps from uv.lock
+cp providers.toml.example providers.toml             # one-time, then edit your local copy
+uv run python trace_llm.py                           # start the proxy on :8080
+uv run pytest                                        # run the test suite
+```
+
 ## Features
 
 - **Multi-provider routing**: Routes requests to Anthropic, OpenCode Zen, or local llama.cpp
