@@ -1,0 +1,48 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "small_model": "opencode/minimax-m2.5-free",
+  "provider": {
+    "anthropic": {
+      "options": {
+        "baseURL": "http://localhost:8080/anthropic/v1"
+      }
+    },
+    "opencode": {
+      "options": {
+        "baseURL": "http://localhost:8080/opencode/zen/v1"
+      }
+    },
+    "internal-proxy": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "(internal)",
+      "options": {
+        "baseURL": "http://localhost:8080/internal/v1"
+      },
+      "models": {
+        "LOCAL Minimax M2.5 NV": {
+          "name": "MiniMax M2.5 (internal)",
+          "limit": {
+            "context": 196608,
+            "output": 65536
+          }
+        }
+      }
+    },
+    "local": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "(local)",
+      "options": {
+        "baseURL": "http://localhost:8080/local/v1"
+      },
+      "models": {
+        "LOCAL Minimax M2.5 NV": {
+          "name": "MiniMax M2.5 (local)",
+          "limit": {
+            "context": 196608,
+            "output": 65536
+          }
+        }
+      }
+    }
+  }
+}

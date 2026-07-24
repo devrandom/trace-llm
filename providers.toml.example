@@ -1,0 +1,4 @@
+[providers]
+anthropic = "https://api.anthropic.com"
+local = "http://localhost:9999"
+xyz = "https://xyz.ai/v1"

@@ -1,0 +1,19 @@
+# uv
+.venv/
+
+# pytest
+.pytest_cache/
+
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Serena cache
+.serena/
+
+# Local env / tooling config
+.envrc
+.codex/
+
+# Local provider config (copied from providers.toml.example)
+providers.toml
