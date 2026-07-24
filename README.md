@@ -1,6 +1,6 @@
 # LLM Tracing Proxy
 
-A mitmproxy-based multi-provider proxy for tracing LLM requests with path-based routing and logging.
+A multi-provider aiohttp reverse proxy for tracing LLM requests with path-based routing and logging.
 
 ## Features
 
@@ -26,5 +26,4 @@ Logs are stored in `log/` directory with timestamps.
 ## Requirements
 
 - Python 3.12+
-- mitmproxy
 - aiohttp

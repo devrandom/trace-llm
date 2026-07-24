@@ -89,7 +89,7 @@ Check `log/latest.log` for formatted request/response JSON, masked secret header
 
 ## Commit & Pull Request Guidelines
 
-Commit subjects in the existing history are short, imperative, and may bundle related changes with semicolons (e.g. `Add README; switch to pure Python aiohttp proxy instead of mitmproxy`). Follow that style.
+Commit subjects in the existing history are short, imperative, and may bundle related changes with semicolons (e.g. `Add README; switch to pure Python aiohttp proxy`). Follow that style.
 
 For pull requests: describe the provider or behavior change, list affected files, and include a snippet of the resulting `log/` output when request/response handling changes.
 
