@@ -333,6 +333,57 @@ async def test_long_tool_call_arguments_are_trimmed_with_count(
     assert long_args not in out
 
 
+async def test_dense_output_one_newline_between_sections_no_blank_lines(
+    running_proxy, capsys, monkeypatch
+):
+    """A reasoning → output → tool_call sequence should produce a single
+    line per logical chunk, joined by exactly one newline (no blank lines)."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    sse_chunks = [
+        b'event: response.reasoning_text.delta\ndata: {"delta":"thinking"}\n\n',
+        b'event: response.output_text.delta\ndata: {"delta":"answering"}\n\n',
+        b'event: response.function_call_arguments.done\n'
+        b'data: {"arguments":"{}","item_id":"z","name":"noop"}\n\n',
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=sse_chunks, detail_stream=_DiscardStream()
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    await r.read()
+    out = capsys.readouterr().out
+    assert out == "thinking\nanswering\ntool call (noop):\n{}\n"
+
+
+async def test_first_section_has_no_leading_newline(
+    running_proxy, capsys, monkeypatch
+):
+    """The very first human section in a stream should not have a leading
+    newline (only the user-message block above it provides separation)."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    sse_chunks = [
+        b'event: response.output_text.delta\ndata: {"delta":"first!"}\n\n',
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=sse_chunks, detail_stream=_DiscardStream()
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    await r.read()
+    out = capsys.readouterr().out
+    assert out == "first!\n"
+
+
 async def test_system_tools_shown_on_first_turn(
     running_proxy, capsys, monkeypatch
 ):

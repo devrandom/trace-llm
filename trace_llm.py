@@ -491,9 +491,17 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                 await response.write(chunk)
                 if not quiet:
                     for et, data in _parse_sse_chunk(chunk):
+                        # Each section emits its own content (no trailing
+                        # newline). A single transition newline is emitted
+                        # immediately before each section when the section
+                        # type changes from the previous one (or after the
+                        # first one) — that's the only separator, so
+                        # consecutive sections are joined by exactly one
+                        # newline (no blank line).
                         human_event: str | None = None
                         style = "normal"
                         emit_delta = False
+                        tool_call_args: tuple[str, str, str] | None = None
                         if et == "response.reasoning_text.delta":
                             human_event = "reasoning"
                             style = "italic"
@@ -519,19 +527,28 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                                     if isinstance(data.get("arguments"), str)
                                     else pending_calls.get(item_id, "")
                                 )
-                                if prev_human_event is not None:
-                                    _log_human("", end="\n")
                                 display, trimmed = _trim_to_line(args)
                                 suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
-                                _log_human(
-                                    f"tool call ({name}):{suffix}\n{display}",
-                                    "italic",
-                                )
+                                tool_call_args = (name, suffix, display)
                                 pending_calls.pop(item_id, None)
                                 human_event = "tool_call"
-                        if human_event and human_event != prev_human_event:
+                        # Emit the transition newline BEFORE the section content
+                        # so it joins the previous section's tail to this
+                        # section's head with exactly one newline.
+                        if (
+                            prev_human_event is not None
+                            and human_event is not None
+                            and human_event != prev_human_event
+                        ):
                             _log_human("", end="\n")
-                        if emit_delta and isinstance(data, dict):
+                        if tool_call_args is not None:
+                            name, suffix, display = tool_call_args
+                            _log_human(
+                                f"tool call ({name}):{suffix}\n{display}",
+                                "italic",
+                                end="",
+                            )
+                        elif emit_delta and isinstance(data, dict):
                             delta = data.get("delta", "")
                             if delta:
                                 _log_human(delta, style, end="")
