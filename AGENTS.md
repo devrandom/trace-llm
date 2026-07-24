@@ -51,10 +51,11 @@ Tests target three layers: pure helpers (`_mask`, `_try_format_json`, `load_prov
 Stdout gets a separate, human-readable stream alongside the detailed log file. ANSI codes are applied only when stdout is a TTY (so the log file stays clean of escape sequences).
 
 - **Session ID** is read from `request_body["client_metadata"]["session_id"]` (Codex envelope field), with a fallback to parsing the `x-codex-turn-metadata` header. See `session_id_for()` and `log/` for samples.
-- **Per-session state** lives in `log/sessions/<session_id>.json` — a list of per-item SHA-256 hashes of the last seen `input[]`. Survives proxy restarts. Writes are atomic (tmp + replace) and best-effort (errors swallowed).
+- **Per-session state** lives in `log/sessions/<session_id>.json` — `input_hashes` (list of per-item SHA-256 hashes of the last seen `input[]`) plus `system_signature` (canonical JSON of `instructions` + sorted `tools`). Survives proxy restarts. Writes are atomic (tmp + replace) and best-effort (errors swallowed).
 - **Delta trimming**: `_compute_delta(prev_hashes, new_items)` returns the new tail items beyond the prior prefix. If an earlier (non-last) item hash diverges, the char delta is summed and emitted as a backtrack warning.
 - **Backtrack warning**: a red standalone line like `⚠ backtrack: 86 chars changed in earlier context` when the client edits buried context instead of just appending a new turn.
-- **Streaming SSE**: during a streamed response, each chunk is parsed via `_parse_sse_chunk`. `response.reasoning_text.delta` is emitted in italics; `response.output_text.delta` is emitted as normal text. Other events are ignored for human output but still flow to the client and the log file unchanged.
+- **System context**: `instructions` and `tools` live at the top level of the Responses request body, never in `input`. When their signature changes (or on the first turn of a session), the proxy emits italic lines: `system: (trimmed N chars)\n<flattened prompt>` (trimmed via `_trim_to_line`) and `tools: (N tools)\nname1, name2, ...` (never trimmed — small, rare, useful for debugging).
+- **Streaming SSE**: during a streamed response, each chunk is parsed via `_parse_sse_chunk`. `response.reasoning_text.delta` is emitted in italics; `response.output_text.delta` is emitted as normal text; `response.function_call_arguments.done` is emitted as `tool call (NAME):\n{ARGS}` in italics (trimmed via `_trim_to_line`, with parallel calls tracked by `item_id`). Sections are joined by exactly one newline (no blank lines).
 
 ## Coding Style & Naming Conventions
 

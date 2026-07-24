@@ -434,10 +434,9 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                         if isinstance(t, dict) and isinstance(t.get("name"), str)
                     ]
                     joined = ", ".join(names) if names else f"{len(tools)} tool definitions"
-                    display, trimmed = _trim_to_line(joined)
-                    base = f" ({len(tools)} tools)"
-                    suffix = base + (f", trimmed {trimmed} chars" if trimmed else "")
-                    _log_human(f"tools:{suffix}\n{display}", "italic")
+                    # Tools list is small, only shown when the system context
+                    # changes, and useful for debugging — never trim it.
+                    _log_human(f"tools: ({len(tools)} tools)\n{joined}", "italic")
             # Emit the last user message in the delta in bold (the new "client → agent").
             for item in reversed(delta_items):
                 txt = _extract_user_text(item)

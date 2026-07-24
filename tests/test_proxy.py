@@ -524,3 +524,35 @@ async def test_long_system_prompt_is_trimmed_with_count(
     assert "trimmed" in out
     # The display string itself should not contain the full prompt.
     assert long_prompt not in out
+
+
+async def test_tools_list_is_not_trimmed_even_when_long(
+    running_proxy, capsys, monkeypatch
+):
+    """The tools list is small, only re-emitted when the system context
+    changes, and useful for debugging — never trim it, even with many tools."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    # Build a long list of tool names — well beyond the 200-char trim threshold.
+    tool_names = [f"tool_{i:03d}_with_a_longer_name" for i in range(30)]
+    proxy_url, upstream = await running_proxy(detail_stream=_DiscardStream())
+    async with ClientSession() as c:
+        await c.post(
+            f"{proxy_url}/echo/v1/messages",
+            json={
+                "instructions": "hi",
+                "tools": [{"name": n} for n in tool_names],
+                "input": [{"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "go"}
+                ]}],
+                "client_metadata": {"session_id": "s5", "turn_id": "t1"},
+            },
+        )
+    out = capsys.readouterr().out
+    assert "tools:" in out
+    # Every tool name appears in the output — nothing was trimmed.
+    for name in tool_names:
+        assert name in out
+    # And no "trimmed" annotation on the tools line.
+    tools_line = [ln for ln in out.splitlines() if ln.startswith("tools:")][0]
+    assert "trimmed" not in tools_line
