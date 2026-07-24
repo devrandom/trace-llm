@@ -36,6 +36,7 @@ Requires: aiohttp (pip install aiohttp)
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import sys
 import time
@@ -150,6 +151,11 @@ _ANSI_BOLD = "\033[1m"
 _ANSI_ITALIC = "\033[3m"
 _ANSI_RED = "\033[31m"
 _ANSI_RESET = "\033[0m"
+
+# Substrings that signal a model is leaking its raw function-call XML into a
+# text payload (reasoning or output) instead of emitting a proper
+# `response.function_call_arguments.done` event.
+_INLINE_TOOL_CALL_MARKERS = ("]<]minimax[>[<tool_call>")
 
 
 def _real_stdout():
@@ -369,6 +375,20 @@ def _parse_sse_chunk(chunk: bytes) -> list[tuple[str, dict | None]]:
     return events
 
 
+def _data_contains_inline_tool_call(data: object) -> bool:
+    """Return True if any string value anywhere in `data` contains one of
+    `_INLINE_TOOL_CALL_MARKERS`. Used to scan nested payloads like
+    `response.completed.response.output[*].content[*].text`, where the
+    streaming-text fields (`delta` / `text`) don't surface the leak."""
+    if isinstance(data, str):
+        return any(m in data for m in _INLINE_TOOL_CALL_MARKERS)
+    if isinstance(data, dict):
+        return any(_data_contains_inline_tool_call(v) for v in data.values())
+    if isinstance(data, list):
+        return any(_data_contains_inline_tool_call(item) for item in data)
+    return False
+
+
 async def handle(request: web.Request) -> web.Response | web.StreamResponse:
     session: ClientSession = request.app["session"]
     quiet: bool = request.app["quiet"]
@@ -485,18 +505,33 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             # strings of the arguments. We accumulate deltas as a fallback in
             # case the `done` event omits `arguments`.
             pending_calls: dict[str, str] = {}
+            # Set when upstream emits inline tool-call markup in any text
+            # payload (reasoning or output, delta or done). Some models leak
+            # their raw function-call XML into text when generation goes off
+            # template, and vLLM doesn't parse it. Closing the upstream and
+            # tearing down the client connection forces the client to retry.
+            aborted = False
             async for chunk in upstream_resp.content.iter_any():
-                chunks.append(chunk)
-                await response.write(chunk)
+                if aborted:
+                    chunks.append(chunk)
+                    continue
+                # Parse before forwarding so a chunk containing the markup is
+                # never written to the client. We scan every event's payload
+                # for `_INLINE_TOOL_CALL_MARKERS`; the recursive walk catches
+                # both flat fields (`delta` / `text`) and nested text inside
+                # `response.completed.response.output[*].content[*].text`.
+                events = _parse_sse_chunk(chunk)
                 if not quiet:
-                    for et, data in _parse_sse_chunk(chunk):
-                        # Each section emits its own content (no trailing
-                        # newline). A single transition newline is emitted
-                        # immediately before each section when the section
-                        # type changes from the previous one (or after the
-                        # first one) — that's the only separator, so
-                        # consecutive sections are joined by exactly one
-                        # newline (no blank line).
+                    # For each event: check for inline tool-call markup
+                    # first; if the event is bad, abort BEFORE emitting its
+                    # content so the bad markup never reaches stdout. Safe
+                    # events preceding a bad event in the same chunk still
+                    # surface — useful for seeing what the model produced
+                    # before it went off template.
+                    for et, data in events:
+                        if isinstance(data, dict) and _data_contains_inline_tool_call(data):
+                            aborted = True
+                            break
                         human_event: str | None = None
                         style = "normal"
                         emit_delta = False
@@ -553,14 +588,42 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                                 _log_human(delta, style, end="")
                         if human_event:
                             prev_human_event = human_event
+                else:
+                    for _et, data in events:
+                        if isinstance(data, dict) and _data_contains_inline_tool_call(data):
+                            aborted = True
+                            break
+                if aborted:
+                    chunks.append(chunk)
+                    upstream_resp.close()
+                    if not quiet:
+                        _log_human(
+                            "⚠ abort: upstream emitted inline tool-call markup; client will retry",
+                            "red",
+                        )
+                    break
+                chunks.append(chunk)
+                try:
+                    await response.write(chunk)
+                except (ConnectionResetError, asyncio.CancelledError):
+                    upstream_resp.close()
+                    break
 
-            await response.write_eof()
-            if not quiet:
-                _log_human("", end="\n")
+            if not aborted:
+                await response.write_eof()
+                if not quiet:
+                    _log_human("", end="\n")
 
             full_body = b"".join(chunks)
             elapsed_ms = (time.monotonic() - t0) * 1000
             log_response(provider, upstream_resp.status, dict(upstream_resp.headers), full_body, elapsed_ms, detail_stream)
+
+            if aborted:
+                # Headers are already sent (response.prepare() ran), so we
+                # can't change the status code. Raising after prepare causes
+                # aiohttp to close the transport, which is the only signal
+                # we can send to force the client to retry.
+                raise ConnectionResetError("upstream emitted inline tool-call markup")
 
             return response
     else:

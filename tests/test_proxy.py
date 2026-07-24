@@ -556,3 +556,208 @@ async def test_tools_list_is_not_trimmed_even_when_long(
     # And no "trimmed" annotation on the tools line.
     tools_line = [ln for ln in out.splitlines() if ln.startswith("tools:")][0]
     assert "trimmed" not in tools_line
+
+
+async def test_abort_on_inline_tool_call_markup_in_output_text_delta(
+    running_proxy, capsys, monkeypatch
+):
+    """Inline `<cmd>` / `<invoke` / `</command>` markup in a streaming
+    output_text delta means the model leaked its raw function-call XML and
+    vLLM didn't parse it. The proxy closes the upstream, raises after
+    `prepare()` so aiohttp resets the transport (forcing the client to
+    retry), and warns on stdout. The chunk carrying the markup is never
+    forwarded or human-emitted; chunks before it are."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    safe_prefix = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"safe prefix","item_id":"o1"}\n\n'
+    )
+    bad = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"<cmd>ls</command>","item_id":"o1"}\n\n'
+    )
+    followup = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"after abort","item_id":"o1"}\n\n'
+    )
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[safe_prefix, bad, followup],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    # Server raised after prepare() so the transport is reset; the client
+    # sees a truncated response and retries.
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    assert "⚠ abort: upstream emitted inline tool-call markup" in out
+    # The safe prefix was emitted before the abort.
+    assert "safe prefix" in out
+    # The bad markup never reached stdout (we broke out before emitting).
+    assert "<cmd>" not in out
+    assert "</command>" not in out
+    # The followup was never emitted.
+    assert "after abort" not in out
+
+
+async def test_abort_on_inline_tool_call_markup_in_reasoning_text_delta(
+    running_proxy, capsys, monkeypatch
+):
+    """Same abort logic applies to reasoning_text deltas — model leaks can
+    appear there too, not just in output_text."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    safe = (
+        b'event: response.reasoning_text.delta\n'
+        b'data: {"delta":"thinking","item_id":"r1"}\n\n'
+    )
+    bad = (
+        b'event: response.reasoning_text.delta\n'
+        b'data: {"delta":"<invoke name=\\"x\\">","item_id":"r1"}\n\n'
+    )
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[safe, bad],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    assert "⚠ abort: upstream emitted inline tool-call markup" in out
+    assert "thinking" in out
+    assert "<invoke" not in out
+
+
+async def test_clean_stream_does_not_abort(
+    running_proxy, capsys, monkeypatch
+):
+    """Regression: a normal tool call delivered through
+    `function_call_arguments.done` must NOT trigger the abort — only the
+    raw XML markup does."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    sse_chunks = [
+        b'event: response.function_call_arguments.done\n'
+        b'data: {"arguments":"{\\"cmd\\":\\"ls\\"}","item_id":"abc",'
+        b'"name":"exec_command"}\n\n',
+        b'event: response.completed\ndata: [DONE]\n\n',
+    ]
+    proxy_url, upstream = await running_proxy(stream_chunks=sse_chunks)
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    body = await r.read()
+    # Full stream forwarded, no partial abort.
+    assert b"exec_command" in body
+    assert b"[DONE]" in body
+    out = capsys.readouterr().out
+    assert "tool call (exec_command):" in out
+    assert "⚠ abort" not in out
+
+
+async def test_abort_on_inline_tool_call_markup_in_response_completed(
+    running_proxy, capsys, monkeypatch
+):
+    """The original case from the log: the markup appears in the FINAL
+    payload inside `response.completed.response.output[*].content[*].text`,
+    not in any delta. The recursive walk must surface this and abort."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    safe = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"all good","item_id":"o1"}\n\n'
+    )
+    # Markup lives in the nested text of the final event.
+    bad = (
+        b'event: response.completed\n'
+        b'data: {"response":{"id":"r1","output":[{"type":"message",'
+        b'"content":[{"type":"output_text",'
+        b'"text":"<cmd>ls</command>"}]}]}}\n\n'
+    )
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[safe, bad],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    assert "⚠ abort: upstream emitted inline tool-call markup" in out
+    # The safe delta before the bad completed event is surfaced.
+    assert "all good" in out
+    # The nested markup never reaches stdout.
+    assert "<cmd>" not in out
+    assert "</command>" not in out
+
+
+async def test_partial_progress_emitted_before_abort(
+    running_proxy, capsys, monkeypatch
+):
+    """Chunks emitted on the human stream before the abort ARE surfaced
+    on stdout — useful for debugging what the model produced before it
+    went off template."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    chunk_a = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"AAA","item_id":"o1"}\n\n'
+    )
+    chunk_b = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"BBB","item_id":"o1"}\n\n'
+    )
+    chunk_c = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"<cmd>bad</command>","item_id":"o1"}\n\n'
+    )
+    chunk_d = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"DDD","item_id":"o1"}\n\n'
+    )
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[chunk_a, chunk_b, chunk_c, chunk_d],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    # A and B were emitted before the abort.
+    assert "AAA" in out
+    assert "BBB" in out
+    # The bad chunk and the followup were not.
+    assert "DDD" not in out
+    assert "<cmd>" not in out
+    assert "⚠ abort" in out
