@@ -362,54 +362,93 @@ def _trim_to_line(text: str, max_chars: int = 200) -> tuple[str, int]:
     return flat[:max_chars].rstrip() + "...", len(flat) - max_chars
 
 
-def _parse_sse_chunk(chunk: bytes) -> list[tuple[str, dict | None]]:
-    """Parse SSE events from a chunk. Returns a list of (event_type, data_dict)
-    tuples, one per complete event found in the chunk. Chunks may carry multiple
-    events (when the upstream flushes them together) or partial events (when
-    the read splits mid-event); partials are dropped, multiples are all yielded.
-    A `[DONE]` data payload yields (event_type, None). If the chunk ends after
-    a `data:` line without a trailing blank line (e.g. the upstream's final
-    event was flushed as one TCP write without the terminator), we flush the
-    pending event ourselves, defaulting `event_type` to `message` per the SSE
-    spec when no `event:` line was seen.
-    """
+class _SseParserState:
+    """State carried across `_parse_sse_chunk` calls when a chunk boundary
+    falls mid-event. Holds the in-progress `event:` line and the accumulated
+    `data:` content; the next chunk's first line is treated as a continuation
+    if it doesn't start with `event:` or `data:`, so a `data:` line split
+    across two TCP reads is reassembled into one event instead of being
+    silently dropped. Without this, the abort check sees `(event_type, None)`
+    on the first read and nothing on the second — the marker in the parsed
+    payload is never scanned, and a large `response.completed` event split
+    mid-string slips past the abort."""
+    __slots__ = ("event_type", "data_str")
+
+    def __init__(self, event_type: str | None = None, data_str: str | None = None) -> None:
+        self.event_type = event_type
+        self.data_str = data_str
+
+
+def _parse_sse_chunk(
+    chunk: bytes,
+    state: _SseParserState | None = None,
+) -> tuple[list[tuple[str, dict | None]], _SseParserState]:
+    """Parse SSE events from a chunk, threading partial-event state across
+    calls so a chunk boundary splitting a `data:` line mid-string doesn't
+    drop the event. Returns (events, new_state).
+
+    `events` is the list of COMPLETE (event_type, data_dict) tuples found
+    in this chunk (a `[DONE]` data payload yields `(event_type, None)`).
+    Complete events — including every reasoning/output delta whose
+    terminator fell inside the chunk — are yielded right away, so the
+    human stream and the per-event marker scan both see them on the same
+    iteration. Reasoning and output text is NOT held back; the caller
+    can emit each delta to stdout as it arrives.
+
+    `new_state` holds ONLY the single in-progress event whose blank-line
+    terminator fell off the end of the chunk (a continuation, expected in
+    the next chunk). The parser does NOT emit it as `(event_type, None)`
+    on its own: doing so would surface a half-parsed event and hide the
+    marker in its `data_str` from the abort check. When the next chunk
+    arrives, its first line is treated as a continuation and concatenated
+    with `state.data_str`; once the terminator is seen, the event yields
+    through `events` like any other complete event.
+
+    Flush happens in two places: (1) mid-stream, when the next chunk's
+    continuation + terminator completes the held event — yielded through
+    `events` like any other complete event; (2) end-of-stream, when
+    `iter_any()` returns and the caller explicitly flushes whatever is
+    still in `new_state` — this is the only path that handles a final
+    event whose terminator never arrived (the upstream closed mid-event
+    or the final chunk lacked the blank line)."""
     try:
         text = chunk.decode("utf-8", errors="replace")
     except Exception:
-        return []
+        return [], _SseParserState()
     events: list[tuple[str, dict | None]] = []
-    event_type: str | None = None
-    data_str: str | None = None
+    event_type: str | None = state.event_type if state is not None else None
+    data_str: str | None = state.data_str if state is not None else None
     for line in text.splitlines():
         if line.startswith("event: "):
             event_type = line[len("event: "):].strip()
+            data_str = None
         elif line.startswith("data: "):
             data_str = line[len("data: "):].strip()
         elif line == "" and event_type is not None:
-            # Blank line ends an event.
             if data_str == "[DONE]" or data_str is None:
                 events.append((event_type, None))
             else:
                 try:
                     events.append((event_type, json.loads(data_str)))
                 except json.JSONDecodeError:
+                    # Invalid (not incomplete) JSON — we DID see the
+                    # blank-line terminator, so the upstream meant what
+                    # it sent. Emit with `data=None` so the caller can
+                    # still match the event_type.
                     events.append((event_type, None))
             event_type = None
             data_str = None
-    # Flush a pending event whose blank-line terminator fell off the end of
-    # the chunk. Without this, an upstream that flushes the final event
-    # without the terminator gets silently dropped — which is exactly the
-    # gap that let /tmp/x (msg_8ec83a9e673b42bb) sneak past the abort check.
-    if data_str is not None:
-        et = event_type if event_type is not None else "message"
-        if data_str == "[DONE]":
-            events.append((et, None))
-        else:
-            try:
-                events.append((et, json.loads(data_str)))
-            except json.JSONDecodeError:
-                events.append((et, None))
-    return events
+        elif data_str is not None:
+            # Continuation line — either the next `data:` line of a
+            # multi-line data field, or the tail of a `data:` line that was
+            # split across chunks. Concatenate without a separator.
+            data_str = data_str + line
+    # Chunk ended mid-event (no terminator yet). Buffer for the next chunk
+    # rather than flushing here — flushing mid-stream would lose the
+    # event's parsed payload and any marker it carries.
+    if event_type is not None or data_str is not None:
+        return events, _SseParserState(event_type=event_type, data_str=data_str)
+    return events, _SseParserState()
 
 
 def _data_contains_inline_tool_call(data: object) -> bool:
@@ -448,6 +487,23 @@ def _find_inline_tool_call(data: object) -> tuple[str, str] | None:
                 return r
         return None
     return None
+
+
+def _log_abort_warning(trigger: tuple[str, str, str]) -> None:
+    """Emit the red abort-warning block: the headline plus `event:`,
+    `marker:`, `matched value:`, and the (trimmed) value itself. Used by
+    both the streaming abort path and the post-loop EOF-flush path."""
+    et, value, marker = trigger
+    display, trimmed = _trim_to_line(value)
+    suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
+    _log_human(
+        "⚠ abort: upstream emitted inline tool-call markup; client will retry",
+        "red",
+    )
+    _log_human(f"  event: {et}", "red")
+    _log_human(f"  marker: {marker!r}", "red")
+    _log_human(f"  matched value:{suffix}", "red")
+    _log_human(f"  {display}", "red")
 
 
 async def handle(request: web.Request) -> web.Response | web.StreamResponse:
@@ -577,6 +633,10 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             # Captured at abort time so the warning can show exactly what
             # fired it — useful for telling deterministic leaks from flaky ones.
             trigger: tuple[str, str, str] | None = None  # (event_type, value, marker)
+            # State carried across `_parse_sse_chunk` calls so a `data:` line
+            # split across two TCP reads is reassembled into one event. The
+            # final pending event is flushed after the loop ends.
+            sse_state = _SseParserState()
             async for chunk in upstream_resp.content.iter_any():
                 if aborted:
                     chunks.append(chunk)
@@ -586,7 +646,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                 # for `_INLINE_TOOL_CALL_MARKERS`; the recursive walk catches
                 # both flat fields (`delta` / `text`) and nested text inside
                 # `response.completed.response.output[*].content[*].text`.
-                events = _parse_sse_chunk(chunk)
+                events, sse_state = _parse_sse_chunk(chunk, sse_state)
                 if not quiet:
                     # For each event: check for inline tool-call markup
                     # first; if the event is bad, abort BEFORE emitting its
@@ -671,17 +731,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                     chunks.append(chunk)
                     upstream_resp.close()
                     if not quiet and trigger is not None:
-                        et, value, marker = trigger
-                        display, trimmed = _trim_to_line(value)
-                        suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
-                        _log_human(
-                            "⚠ abort: upstream emitted inline tool-call markup; client will retry",
-                            "red",
-                        )
-                        _log_human(f"  event: {et}", "red")
-                        _log_human(f"  marker: {marker!r}", "red")
-                        _log_human(f"  matched value:{suffix}", "red")
-                        _log_human(f"  {display}", "red")
+                        _log_abort_warning(trigger)
                     break
                 chunks.append(chunk)
                 try:
@@ -690,7 +740,42 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                     upstream_resp.close()
                     break
 
-            if not aborted:
+            # End-of-stream flush: the parser held this event in `sse_state`
+            # because its blank-line terminator never arrived — either the
+            # upstream's last event was flushed without the terminator, or
+            # the final chunk ended mid-data-line and no more chunks came.
+            # Without this flush, the event's payload would be silently
+            # dropped and any marker in it would slip past the abort. We
+            # also scan the raw `data_str` (not just the parsed JSON) so a
+            # truly truncated final event whose JSON never completes can't
+            # slip through either.
+            if not aborted and (sse_state.event_type is not None or sse_state.data_str is not None):
+                et = sse_state.event_type if sse_state.event_type is not None else "message"
+                data_str = sse_state.data_str or ""
+                if data_str == "[DONE]" or not data_str:
+                    payload = None
+                else:
+                    try:
+                        payload = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        payload = None
+                if payload is not None and isinstance(payload, dict):
+                    match = _find_inline_tool_call(payload)
+                    if match is not None:
+                        value, marker = match
+                        trigger = (et, value, marker)
+                        aborted = True
+                elif payload is None and data_str:
+                    for m in _INLINE_TOOL_CALL_MARKERS:
+                        if m in data_str:
+                            trigger = (et, data_str, m)
+                            aborted = True
+                            break
+
+            if aborted:
+                if not quiet and trigger is not None:
+                    _log_abort_warning(trigger)
+            else:
                 await response.write_eof()
                 if not quiet:
                     _log_human("", end="\n")

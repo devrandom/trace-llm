@@ -10,6 +10,7 @@ from trace_llm import (
     _extract_turn_items,
     _format_human,
     _hash_input_item,
+    _INLINE_TOOL_CALL_MARKERS,
     _parse_sse_chunk,
     _system_signature,
     _trim_to_line,
@@ -239,28 +240,33 @@ class TestSystemSignature:
 class TestParseSseChunk:
     def test_reasoning_delta(self):
         chunk = b"event: response.reasoning_text.delta\ndata: {\"delta\":\"thinking...\"}\n\n"
-        events = _parse_sse_chunk(chunk)
+        events, state = _parse_sse_chunk(chunk)
         assert events == [("response.reasoning_text.delta", {"delta": "thinking..."})]
+        assert state.event_type is None and state.data_str is None
 
     def test_output_text_delta(self):
         chunk = b"event: response.output_text.delta\ndata: {\"delta\":\"Hello\"}\n\n"
-        events = _parse_sse_chunk(chunk)
+        events, state = _parse_sse_chunk(chunk)
         assert events == [("response.output_text.delta", {"delta": "Hello"})]
+        assert state.event_type is None and state.data_str is None
 
     def test_done_sentinel(self):
         chunk = b"event: response.completed\ndata: [DONE]\n\n"
-        events = _parse_sse_chunk(chunk)
+        events, state = _parse_sse_chunk(chunk)
         assert events == [("response.completed", None)]
+        assert state.event_type is None and state.data_str is None
 
     def test_garbage_data_returns_none_for_data(self):
         chunk = b"event: response.output_text.delta\ndata: not-json\n\n"
-        events = _parse_sse_chunk(chunk)
+        events, _ = _parse_sse_chunk(chunk)
         assert events == [("response.output_text.delta", None)]
 
-    def test_incomplete_chunk_returns_empty(self):
+    def test_incomplete_chunk_buffers_state_for_next_call(self):
         chunk = b"event: response.output_text.delta\n"
-        events = _parse_sse_chunk(chunk)
+        events, state = _parse_sse_chunk(chunk)
         assert events == []
+        assert state.event_type == "response.output_text.delta"
+        assert state.data_str is None
 
     def test_multiple_events_in_one_chunk(self):
         chunk = (
@@ -268,12 +274,80 @@ class TestParseSseChunk:
             b"event: response.output_text.delta\ndata: {\"delta\":\"b\"}\n\n"
             b"event: response.completed\ndata: [DONE]\n\n"
         )
-        events = _parse_sse_chunk(chunk)
+        events, state = _parse_sse_chunk(chunk)
         assert events == [
             ("response.output_text.delta", {"delta": "a"}),
             ("response.output_text.delta", {"delta": "b"}),
             ("response.completed", None),
         ]
+        assert state.event_type is None and state.data_str is None
+
+    def test_data_line_split_across_two_chunks_reassembles(self):
+        """The bug: a `data:` line that spans two TCP reads must reassemble
+        into one event so the abort check sees the parsed payload. The first
+        chunk yields no events but buffers state; the second chunk picks up
+        the continuation line and parses the now-complete JSON."""
+        chunk_a = b'event: response.completed\ndata: {"response":{"id":"r1","o'
+        events_a, state_a = _parse_sse_chunk(chunk_a)
+        assert events_a == []
+        assert state_a.event_type == "response.completed"
+        assert state_a.data_str == '{"response":{"id":"r1","o'
+
+        chunk_b = b'utput":[]}}\n\n'
+        events_b, state_b = _parse_sse_chunk(chunk_b, state_a)
+        assert events_b == [
+            ("response.completed", {"response": {"id": "r1", "output": []}}),
+        ]
+        assert state_b.event_type is None and state_b.data_str is None
+
+    def test_partial_json_across_chunks_does_not_emit_until_complete(self):
+        """If the JSON itself spans the boundary (incomplete in the first
+        chunk), we don't prematurely emit `(event_type, None)` — we wait for
+        the next chunk to fill in the closing brace."""
+        chunk_a = b'event: x\ndata: {"a":1,"b":'
+        events_a, state_a = _parse_sse_chunk(chunk_a)
+        assert events_a == []
+        assert state_a.data_str == '{"a":1,"b":'
+
+        chunk_b = b'2}\n\n'
+        events_b, _ = _parse_sse_chunk(chunk_b, state_a)
+        assert events_b == [("x", {"a": 1, "b": 2})]
+
+    def test_marker_bytes_split_across_two_chunks_reassembles(self):
+        """The marker can land right at the chunk boundary too — neither
+        chunk alone contains the full 24-byte signature, so a stateless
+        scan of each chunk's `data_str` would miss it. The continuation
+        concatenation puts both halves back into one `data_str` before
+        the JSON terminator arrives, so the marker scan on the parsed
+        event fires."""
+        marker = _INLINE_TOOL_CALL_MARKERS[0]
+        marker_bytes = marker.encode()
+        # Split the marker at byte 10 (the `m` of `minimax`).
+        marker_first_half = marker_bytes[:10]
+        marker_second_half = marker_bytes[10:]
+        assert len(marker_first_half) == 10
+        assert len(marker_second_half) == len(marker_bytes) - 10
+        prefix = b'{"r":{"text":"'
+        suffix = b'"}}'
+        chunk_a = (
+            b"event: response.completed\ndata: " + prefix + marker_first_half
+        )
+        chunk_b = marker_second_half + suffix + b"\n\n"
+        events_a, state_a = _parse_sse_chunk(chunk_a)
+        assert events_a == []
+        assert state_a.data_str == (prefix + marker_first_half).decode()
+        # Neither half contains the full marker on its own.
+        assert marker not in state_a.data_str
+        assert marker not in chunk_b.decode()
+
+        events_b, _ = _parse_sse_chunk(chunk_b, state_a)
+        assert len(events_b) == 1
+        et, payload = events_b[0]
+        assert et == "response.completed"
+        # The marker lands inside the `text` string value, so the
+        # parsed payload has the marker as the value of `text` — the
+        # surrounding JSON structure is gone, just the inner string.
+        assert payload == {"r": {"text": marker}}
 
 
 # ---------- _format_human ----------

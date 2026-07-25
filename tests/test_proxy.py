@@ -771,17 +771,15 @@ async def test_chunk_with_no_trailing_blank_line_is_still_parsed(
     running_proxy, capsys, monkeypatch
 ):
     """Regression: the upstream sometimes flushes the final SSE event as
-    one TCP write WITHOUT the trailing blank line. `_parse_sse_chunk`
-    used to drop those events silently, which let the leaked-XML case
-    from /tmp/x (msg_8ec83a9e673b42bb) sneak past the abort check. The
-    parser now flushes a pending `data:` at end-of-chunk, defaulting the
+    one TCP write WITHOUT the trailing blank line. The streaming loop now
+    flushes the pending `data:` after `iter_any()` ends, defaulting the
     event type to `message` per the SSE spec when no `event:` line was
     seen — so the abort fires here too."""
     import trace_llm as t
     monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
     marker = t._INLINE_TOOL_CALL_MARKERS[0]
     # Chunk: a single `data:` line, NO `event:` line, NO trailing blank
-    # line. This is exactly the shape /tmp/x had.
+    # line. The default event type is `message` per the SSE spec.
     chunk = (
         b'data: {"response":{"id":"r1","output":[{"type":"message",'
         b'"content":[{"type":"output_text","text":"' + marker.encode() + b'"}]}]}}\n'
@@ -806,12 +804,14 @@ async def test_chunk_with_no_trailing_blank_line_is_still_parsed(
     assert "event: message" in out
 
 
-async def test_partial_chunk_is_still_dropped(
+async def test_partial_chunk_alone_does_not_fire(
     running_proxy, capsys, monkeypatch
 ):
-    """Companion regression: a chunk that genuinely ends MID-data-line
-    (continuation expected in the next chunk) is still dropped, so we
-    don't double-count the event when the next chunk arrives."""
+    """A chunk that ends MID-data-line (continuation expected in the next
+    chunk) is buffered into the parser state, not emitted as a partial
+    event. With only this chunk in the stream, the loop ends and the EOF
+    flush runs, but the JSON is incomplete so the marker check has nothing
+    to match against — no abort, no marker report."""
     import trace_llm as t
     monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
     # Half an event — no terminator, no closing brace.
@@ -830,9 +830,99 @@ async def test_partial_chunk_is_still_dropped(
         await r.read()
     except Exception:
         pass
-    # No abort (incomplete JSON can't be parsed, no marker check fires).
     out = capsys.readouterr().out
     assert "⚠ abort" not in out
+
+
+async def test_event_split_across_two_chunks_with_marker_aborts(
+    running_proxy, capsys, monkeypatch
+):
+    """Regression: a `response.completed` event whose `data:` JSON is split
+    across two TCP reads must reassemble into one event so the abort
+    check sees the parsed payload. Without the stateful parser, the first
+    chunk yields `(event_type, None)` (JSON parse fails) and the second
+    chunk yields nothing (its first line is a continuation that the old
+    parser ignored) — the marker never gets scanned and the response
+    slips through. The fix threads `_SseParserState` across calls so the
+    continuation line concatenates with the buffered `data_str`."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
+    # A response.completed payload with the marker inside the message text.
+    # We split the JSON mid-string value so neither chunk alone parses.
+    # Split point sits inside the `"text":"<marker>"` string — both halves
+    # are syntactically invalid JSON on their own.
+    payload_prefix = (
+        b'{"response":{"id":"r1","output":[{"type":"message",'
+        b'"content":[{"type":"output_text","text":"'
+    )
+    payload_suffix = marker.encode() + b'"}]}]}}\n'
+    chunk_a = b'event: response.completed\ndata: ' + payload_prefix
+    chunk_b = payload_suffix + b'\n'
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[chunk_a, chunk_b],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    assert "⚠ abort: upstream emitted inline tool-call markup" in out
+    # The reassembled event type surfaces in the trigger report.
+    assert "event: response.completed" in out
+    # The trigger report names what was matched.
+    assert "matched value:" in out
+
+
+async def test_marker_bytes_split_across_two_chunks_aborts(
+    running_proxy, capsys, monkeypatch
+):
+    """Regression: the marker signature can land right at the chunk
+    boundary too — neither chunk's `data_str` alone contains the full
+    24-byte marker. The continuation-concatenation reassembles the bytes
+    before the JSON terminator arrives, so the parsed event has the
+    marker and the abort fires. Without this, the per-chunk scan misses
+    the signature entirely and the leak slips through."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
+    # Split the marker at byte 10 so neither chunk's data_str alone
+    # contains the full signature.
+    marker_first = marker.encode()[:10]
+    marker_second = marker.encode()[10:]
+    chunk_a = (
+        b"event: response.completed\ndata: "
+        + b'{"r":{"text":"'
+        + marker_first
+    )
+    chunk_b = marker_second + b'"}}\n\n'
+    # Sanity check: the full marker is in neither half on its own.
+    assert marker.encode() not in chunk_a
+    assert marker.encode() not in chunk_b
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[chunk_a, chunk_b],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    assert "⚠ abort: upstream emitted inline tool-call markup" in out
+    assert "event: response.completed" in out
 
 
 async def test_non_streaming_body_with_marker_aborts(
