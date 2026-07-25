@@ -367,7 +367,11 @@ def _parse_sse_chunk(chunk: bytes) -> list[tuple[str, dict | None]]:
     tuples, one per complete event found in the chunk. Chunks may carry multiple
     events (when the upstream flushes them together) or partial events (when
     the read splits mid-event); partials are dropped, multiples are all yielded.
-    A `[DONE]` data payload yields (event_type, None).
+    A `[DONE]` data payload yields (event_type, None). If the chunk ends after
+    a `data:` line without a trailing blank line (e.g. the upstream's final
+    event was flushed as one TCP write without the terminator), we flush the
+    pending event ourselves, defaulting `event_type` to `message` per the SSE
+    spec when no `event:` line was seen.
     """
     try:
         text = chunk.decode("utf-8", errors="replace")
@@ -392,6 +396,19 @@ def _parse_sse_chunk(chunk: bytes) -> list[tuple[str, dict | None]]:
                     events.append((event_type, None))
             event_type = None
             data_str = None
+    # Flush a pending event whose blank-line terminator fell off the end of
+    # the chunk. Without this, an upstream that flushes the final event
+    # without the terminator gets silently dropped — which is exactly the
+    # gap that let /tmp/x (msg_8ec83a9e673b42bb) sneak past the abort check.
+    if data_str is not None:
+        et = event_type if event_type is not None else "message"
+        if data_str == "[DONE]":
+            events.append((et, None))
+        else:
+            try:
+                events.append((et, json.loads(data_str)))
+            except json.JSONDecodeError:
+                events.append((et, None))
     return events
 
 

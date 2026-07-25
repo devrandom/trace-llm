@@ -767,6 +767,74 @@ async def test_partial_progress_emitted_before_abort(
     assert "⚠ abort" in out
 
 
+async def test_chunk_with_no_trailing_blank_line_is_still_parsed(
+    running_proxy, capsys, monkeypatch
+):
+    """Regression: the upstream sometimes flushes the final SSE event as
+    one TCP write WITHOUT the trailing blank line. `_parse_sse_chunk`
+    used to drop those events silently, which let the leaked-XML case
+    from /tmp/x (msg_8ec83a9e673b42bb) sneak past the abort check. The
+    parser now flushes a pending `data:` at end-of-chunk, defaulting the
+    event type to `message` per the SSE spec when no `event:` line was
+    seen — so the abort fires here too."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
+    # Chunk: a single `data:` line, NO `event:` line, NO trailing blank
+    # line. This is exactly the shape /tmp/x had.
+    chunk = (
+        b'data: {"response":{"id":"r1","output":[{"type":"message",'
+        b'"content":[{"type":"output_text","text":"' + marker.encode() + b'"}]}]}}\n'
+    )
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[chunk],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    assert "⚠ abort: upstream emitted inline tool-call markup" in out
+    # The default `message` event type surfaces in the trigger report.
+    assert "event: message" in out
+
+
+async def test_partial_chunk_is_still_dropped(
+    running_proxy, capsys, monkeypatch
+):
+    """Companion regression: a chunk that genuinely ends MID-data-line
+    (continuation expected in the next chunk) is still dropped, so we
+    don't double-count the event when the next chunk arrives."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    # Half an event — no terminator, no closing brace.
+    chunk = b'event: response.output_text.delta\ndata: {"delta":"hel'
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[chunk],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    # No abort (incomplete JSON can't be parsed, no marker check fires).
+    out = capsys.readouterr().out
+    assert "⚠ abort" not in out
+
+
 async def test_abort_message_reports_what_triggered_it(
     running_proxy, capsys, monkeypatch
 ):
