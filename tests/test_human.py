@@ -349,6 +349,66 @@ class TestParseSseChunk:
         # surrounding JSON structure is gone, just the inner string.
         assert payload == {"r": {"text": marker}}
 
+    def test_new_event_line_emits_buffered_payload_first(self):
+        """Regression: a `data:` line split across chunks whose continuation
+        chunk starts a new `event:` line WITHOUT a blank-line terminator
+        separating the two events must still emit the reassembled previous
+        event. Before the fix, the new-`event:` branch reset `data_str` to
+        None unconditionally and the previous event was silently dropped —
+        losing the human-stream emission AND, more importantly, the marker
+        scan on a payload like `response.completed.response.output[*].
+        content[*].text` that carries the marker. With the fix, the
+        buffered payload is flushed as a complete event before state resets.
+        """
+        chunk_a = b'event: response.completed\ndata: {"response":{"id":"r1","o'
+        events_a, state_a = _parse_sse_chunk(chunk_a)
+        assert events_a == []
+        assert state_a.event_type == "response.completed"
+        assert state_a.data_str == '{"response":{"id":"r1","o'
+
+        # Continuation completes the JSON, then a new event starts without
+        # a blank-line terminator between them.
+        chunk_b = (
+            b'utput":[]}}'
+            b'\nevent: response.refusal.delta'
+            b'\ndata: {"delta":"..."}'
+            b'\n\n'
+        )
+        events_b, state_b = _parse_sse_chunk(chunk_b, state_a)
+        assert events_b == [
+            ("response.completed", {"response": {"id": "r1", "output": []}}),
+            ("response.refusal.delta", {"delta": "..."}),
+        ]
+        assert state_b.event_type is None and state_b.data_str is None
+
+    def test_new_event_line_without_buffered_payload_emits_normal_complete_event(self):
+        """Sanity: an `event:` line with no buffered `data:` line followed
+        by a blank-line terminator emits the event as `(event_type, None)`
+        via the normal terminator branch (not the new-`event:` flush path,
+        which only fires when there IS a buffered payload to flush first).
+        """
+        chunk = b"event: response.output_text.delta\n\n"
+        events, state = _parse_sse_chunk(chunk)
+        assert events == [("response.output_text.delta", None)]
+        assert state.event_type is None and state.data_str is None
+
+    def test_buffered_data_with_no_event_type_defaults_to_message(self):
+        """If the previous `data:` line was buffered without an `event:`
+        line preceding it (rare but possible), flushing on the new
+        `event:` line uses the SSE-spec default `message` event type."""
+        chunk_a = b'data: {"a": 1}'
+        events_a, state_a = _parse_sse_chunk(chunk_a)
+        assert events_a == []
+        assert state_a.event_type is None
+        assert state_a.data_str == '{"a": 1}'
+
+        chunk_b = b'\nevent: response.output_text.delta\ndata: {"delta":"x"}\n\n'
+        events_b, _ = _parse_sse_chunk(chunk_b, state_a)
+        assert events_b == [
+            ("message", {"a": 1}),
+            ("response.output_text.delta", {"delta": "x"}),
+        ]
+
 
 # ---------- _format_human ----------
 

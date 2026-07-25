@@ -379,6 +379,24 @@ class _SseParserState:
         self.data_str = data_str
 
 
+def _finalize_sse_payload(data_str: str | None) -> dict | None:
+    """Parse an SSE `data:` payload into a JSON dict, or None on `[DONE]`/empty/failure.
+
+    Used in three places: the mid-stream blank-line terminator in `_parse_sse_chunk`,
+    the mid-stream new-`event:` flush in `_parse_sse_chunk` (when the previous
+    event's blank-line terminator was replaced by a new event without one), and
+    the streaming loop's end-of-stream flush. All three sites treat `[DONE]`,
+    empty payloads, and JSON parse failures identically — no payload to act on,
+    the event_type is still surfaced so callers can match against it.
+    """
+    if not data_str or data_str == "[DONE]":
+        return None
+    try:
+        return json.loads(data_str)
+    except json.JSONDecodeError:
+        return None
+
+
 def _parse_sse_chunk(
     chunk: bytes,
     state: _SseParserState | None = None,
@@ -404,13 +422,17 @@ def _parse_sse_chunk(
     with `state.data_str`; once the terminator is seen, the event yields
     through `events` like any other complete event.
 
-    Flush happens in two places: (1) mid-stream, when the next chunk's
-    continuation + terminator completes the held event — yielded through
-    `events` like any other complete event; (2) end-of-stream, when
-    `iter_any()` returns and the caller explicitly flushes whatever is
-    still in `new_state` — this is the only path that handles a final
-    event whose terminator never arrived (the upstream closed mid-event
-    or the final chunk lacked the blank line)."""
+    A buffered event is flushed in three places: (1) mid-stream, when its
+    blank-line terminator arrives inside this chunk — yields through
+    `events`; (2) mid-stream, when a new `event:` line arrives before the
+    previous event's terminator (the upstream skipped the blank line and
+    went straight to the next event) — the buffered payload is emitted
+    as a complete event first, then state resets for the new event; (3)
+    end-of-stream, when `iter_any()` returns and the caller explicitly
+    flushes whatever is still in `new_state` — this is the only path that
+    handles a final event whose terminator never arrived (the upstream
+    closed mid-event or the final chunk lacked the blank line).
+    """
     try:
         text = chunk.decode("utf-8", errors="replace")
     except Exception:
@@ -420,22 +442,25 @@ def _parse_sse_chunk(
     data_str: str | None = state.data_str if state is not None else None
     for line in text.splitlines():
         if line.startswith("event: "):
+            # If the previous event's `data:` line was split across chunks
+            # and its blank-line terminator never arrived before this new
+            # `event:` line, flush it as a complete event first. Without
+            # this, the reassembled payload is silently dropped — losing
+            # both the human-stream emission and the marker scan that
+            # catches `_INLINE_TOOL_CALL_MARKERS` (a marker in a `response.
+            # completed.response.output[*].content[*].text` split across
+            # two TCP reads whose continuation chunk starts a new event
+            # would otherwise slip past abort and reach the client).
+            if data_str is not None:
+                events.append(
+                    (event_type or "message", _finalize_sse_payload(data_str))
+                )
             event_type = line[len("event: "):].strip()
             data_str = None
         elif line.startswith("data: "):
             data_str = line[len("data: "):].strip()
         elif line == "" and event_type is not None:
-            if data_str == "[DONE]" or data_str is None:
-                events.append((event_type, None))
-            else:
-                try:
-                    events.append((event_type, json.loads(data_str)))
-                except json.JSONDecodeError:
-                    # Invalid (not incomplete) JSON — we DID see the
-                    # blank-line terminator, so the upstream meant what
-                    # it sent. Emit with `data=None` so the caller can
-                    # still match the event_type.
-                    events.append((event_type, None))
+            events.append((event_type, _finalize_sse_payload(data_str)))
             event_type = None
             data_str = None
         elif data_str is not None:
@@ -752,13 +777,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             if not aborted and (sse_state.event_type is not None or sse_state.data_str is not None):
                 et = sse_state.event_type if sse_state.event_type is not None else "message"
                 data_str = sse_state.data_str or ""
-                if data_str == "[DONE]" or not data_str:
-                    payload = None
-                else:
-                    try:
-                        payload = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        payload = None
+                payload = _finalize_sse_payload(data_str)
                 if payload is not None and isinstance(payload, dict):
                     match = _find_inline_tool_call(payload)
                     if match is not None:

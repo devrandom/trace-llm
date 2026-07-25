@@ -1170,3 +1170,67 @@ async def test_turn_with_only_tool_results_still_surfaces(
     assert "result payload" in second_out
     # Turn 2 must NOT re-emit the kickoff (it's unchanged from turn 1).
     assert second_out.count("client → agent:") == 0
+
+
+async def test_split_data_then_new_event_with_marker_aborts(
+    running_proxy, capsys, monkeypatch
+):
+    """Regression: a `response.completed` event whose `data:` JSON is split
+    across two TCP reads AND whose continuation chunk starts a new `event:`
+    line without a blank-line terminator between them must still abort on
+    a marker in the reassembled payload. Before the fix, the new-`event:`
+    branch in `_parse_sse_chunk` reset `data_str` to None unconditionally,
+    silently dropping the reassembled previous event — the marker in
+    `response.completed.response.output[*].content[*].text` slipped past
+    the abort scan and reached the client. This combines the split-data
+    regression with the marker-detection regression into one end-to-end
+    shape."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
+    # A `response.completed` payload with the marker inside the message text.
+    # We split mid-`text` value: chunk_a ends right after `"text":"` so
+    # neither half is valid JSON on its own, and chunk_b starts the marker
+    # bytes immediately — the new `event:` line comes right after the JSON
+    # closes (no blank terminator between events).
+    payload_prefix = (
+        b'{"response":{"id":"r1","output":[{"type":"message",'
+        b'"content":[{"type":"output_text","text":"'
+    )
+    payload_suffix = marker.encode() + b'"}]}]}}'
+    chunk_a = b"event: response.completed\ndata: " + payload_prefix
+    chunk_b = (
+        payload_suffix
+        + b"\nevent: response.refusal.delta"
+        + b'\ndata: {"delta":"..."}'
+        + b"\n\n"
+    )
+    # Sanity: chunk_a alone has no marker (it ends mid-`text` value, no
+    # closing quote yet). chunk_b alone has the full marker signature in
+    # its first bytes — that's the load-bearing split.
+    assert marker.encode() not in chunk_a
+    assert marker.encode() in chunk_b
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[chunk_a, chunk_b],
+        detail_stream=_DiscardStream(),
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    out = capsys.readouterr().out
+    # The reassembled event was flushed and the recursive marker scan
+    # walked into `response.output[*].content[*].text` — abort fires.
+    assert "⚠ abort: upstream emitted inline tool-call markup" in out
+    assert "event: response.completed" in out
+    assert "matched value:" in out
+    # And the bad event was the one with the marker, not the trailing
+    # `response.refusal.delta` (which has no marker and would otherwise
+    # have been emitted to the client).
+    assert "response.refusal.delta" not in out.split("⚠ abort")[1]
