@@ -755,8 +755,6 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                 if aborted:
                     chunks.append(chunk)
                     upstream_resp.close()
-                    if not quiet and trigger is not None:
-                        _log_abort_warning(trigger)
                     break
                 chunks.append(chunk)
                 try:
@@ -795,7 +793,15 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                 if not quiet and trigger is not None:
                     _log_abort_warning(trigger)
             else:
-                await response.write_eof()
+                # The client may have disconnected between the last chunk
+                # write and here — aiohttp raises ClientConnectionResetError
+                # (a ConnectionResetError subclass) from `_write` in that
+                # case. That's a normal hangup, not a bug; swallow it so the
+                # traceback doesn't clutter logs.
+                try:
+                    await response.write_eof()
+                except ConnectionResetError:
+                    pass
                 if not quiet:
                     _log_human("", end="\n")
 

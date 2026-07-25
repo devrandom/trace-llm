@@ -1172,6 +1172,54 @@ async def test_turn_with_only_tool_results_still_surfaces(
     assert second_out.count("client → agent:") == 0
 
 
+async def test_client_disconnect_before_write_eof_does_not_clutter_logs(
+    running_proxy, capsys, monkeypatch
+):
+    """Regression: a clean stream where the client closes between the
+    last chunk's `response.write` and the post-loop `response.write_eof`
+    used to surface as a noisy `ClientConnectionResetError: Cannot write
+    to closing transport` traceback. aiohttp raises that error from its
+    `_write` because the transport is gone — it's a normal hangup, not a
+    bug. The proxy swallows it so the operator's log stays clean. The
+    chunked-stream terminator simply doesn't get sent, which is fine:
+    the client already disconnected.
+    """
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    # Two chunks; we'll have the fake upstream pause between them so the
+    # client can disconnect in the gap.
+    chunk_a = b'event: response.output_text.delta\ndata: {"delta":"a"}\n\n'
+    chunk_b = b'event: response.completed\ndata: [DONE]\n\n'
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[chunk_a, chunk_b],
+        detail_stream=_DiscardStream(),
+    )
+
+    async with ClientSession() as c:
+        async with c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        ) as r:
+            # Read just the first chunk, then exit the `async with` block
+            # so aiohttp closes the client connection before the proxy
+            # reaches its post-loop `write_eof`.
+            buf = b""
+            async for raw in r.content.iter_any():
+                buf += raw
+                if b'"delta":"a"' in buf:
+                    break
+            # Falling out of `async with` here closes the connection.
+    # Give the proxy a moment to finish its write_eof on the closed socket.
+    import asyncio as _asyncio
+    await _asyncio.sleep(0.1)
+    out = capsys.readouterr().out
+    # No abort warning (stream was clean) and no aiohttp error log.
+    assert "⚠ abort" not in out
+    assert "Error handling request" not in out
+    assert "ClientConnectionResetError" not in out
+    assert "Cannot write to closing transport" not in out
+
+
 async def test_split_data_then_new_event_with_marker_aborts(
     running_proxy, capsys, monkeypatch
 ):
