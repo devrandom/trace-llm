@@ -835,6 +835,109 @@ async def test_partial_chunk_is_still_dropped(
     assert "⚠ abort" not in out
 
 
+async def test_non_streaming_body_with_marker_aborts(
+    running_proxy, capsys, monkeypatch
+):
+    """Regression: a NON-streaming response body that contains the marker
+    must also abort. The streaming-path marker check doesn't help here —
+    the body is one big JSON blob, not SSE events. This is exactly the
+    shape the second /tmp/x case took (raw pretty-printed JSON body)."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
+    body = (
+        b'{"response":{"id":"r1","output":[{"type":"message",'
+        b'"content":[{"type":"output_text","text":"' + marker.encode() + b'"}]}]}}'
+    )
+    # Override FakeUpstream to return the canned body instead of echoing the request.
+    from aiohttp import web
+    class _BodyUpstream:
+        def __init__(self, body):
+            self.body = body
+            self.app = web.Application()
+            self.app.router.add_route("*", "/{path:.*}", self._handle)
+        async def _handle(self, request):
+            return web.Response(
+                status=200,
+                headers={"content-type": "application/json"},
+                body=self.body,
+            )
+    up = _BodyUpstream(body)
+    up_srv = TestServer(up.app)
+    await up_srv.start_server()
+    proxy_app = t.make_app(
+        {"echo": f"http://{up_srv.host}:{up_srv.port}"},
+        quiet=False,
+        log_dir="/tmp/test_log_dir",
+        detail_stream=_DiscardStream(),
+    )
+    proxy_srv = TestServer(proxy_app)
+    await proxy_srv.start_server()
+    try:
+        async with ClientSession() as c:
+            r = await c.post(
+                f"http://{proxy_srv.host}:{proxy_srv.port}/echo/v1/chat/completions",
+                json={"stream": False, "model": "x"},
+            )
+        assert r.status == 500
+        try:
+            await r.read()
+        except Exception:
+            pass
+        out = capsys.readouterr().out
+        assert "⚠ abort: upstream emitted inline tool-call markup" in out
+        assert "event: response.body" in out
+    finally:
+        await proxy_srv.close()
+        await up_srv.close()
+
+
+async def test_non_streaming_body_without_marker_passes_through(
+    running_proxy, capsys, monkeypatch
+):
+    """Regression: a clean non-streaming body is forwarded unchanged."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    body = b'{"response":{"id":"r1","output":[{"type":"message","content":[{"type":"output_text","text":"clean"}]}]}}'
+    from aiohttp import web
+    class _BodyUpstream:
+        def __init__(self, body):
+            self.body = body
+            self.app = web.Application()
+            self.app.router.add_route("*", "/{path:.*}", self._handle)
+        async def _handle(self, request):
+            return web.Response(
+                status=200,
+                headers={"content-type": "application/json"},
+                body=self.body,
+            )
+    up = _BodyUpstream(body)
+    up_srv = TestServer(up.app)
+    await up_srv.start_server()
+    proxy_app = t.make_app(
+        {"echo": f"http://{up_srv.host}:{up_srv.port}"},
+        quiet=False,
+        log_dir="/tmp/test_log_dir",
+        detail_stream=_DiscardStream(),
+    )
+    proxy_srv = TestServer(proxy_app)
+    await proxy_srv.start_server()
+    try:
+        async with ClientSession() as c:
+            r = await c.post(
+                f"http://{proxy_srv.host}:{proxy_srv.port}/echo/v1/chat/completions",
+                json={"stream": False, "model": "x"},
+            )
+        assert r.status == 200
+        resp_body = await r.read()
+        assert resp_body == body
+        out = capsys.readouterr().out
+        assert "⚠ abort" not in out
+    finally:
+        await proxy_srv.close()
+        await up_srv.close()
+
+
 async def test_abort_message_reports_what_triggered_it(
     running_proxy, capsys, monkeypatch
 ):

@@ -716,6 +716,39 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             resp_body = await upstream_resp.read()
             elapsed_ms = (time.monotonic() - t0) * 1000
 
+            # Same marker check as the streaming path, but on the full
+            # JSON body — models can leak their raw tool-call template
+            # into the output text of a non-streaming response just as
+            # easily as into a delta (the /tmp/x case after the SSE fix
+            # landed was exactly this shape).
+            if not quiet:
+                try:
+                    body_obj = json.loads(resp_body)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    body_obj = None
+                if body_obj is not None:
+                    match = _find_inline_tool_call(body_obj)
+                    if match is not None:
+                        value, marker = match
+                        _log_human(
+                            "⚠ abort: upstream emitted inline tool-call markup; client will retry",
+                            "red",
+                        )
+                        _log_human("  event: response.body", "red")
+                        _log_human(f"  marker: {marker!r}", "red")
+                        display, trimmed = _trim_to_line(value)
+                        suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
+                        _log_human(f"  matched value:{suffix}", "red")
+                        _log_human(f"  {display}", "red")
+                        log_response(
+                            provider, upstream_resp.status,
+                            dict(upstream_resp.headers), resp_body,
+                            elapsed_ms, detail_stream,
+                        )
+                        raise ConnectionResetError(
+                            "upstream emitted inline tool-call markup"
+                        )
+
             log_response(provider, upstream_resp.status, dict(upstream_resp.headers), resp_body, elapsed_ms, detail_stream)
 
             resp_headers = {
