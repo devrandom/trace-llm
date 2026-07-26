@@ -514,21 +514,34 @@ def _find_inline_tool_call(data: object) -> tuple[str, str] | None:
     return None
 
 
-def _log_abort_warning(trigger: tuple[str, str, str]) -> None:
+def _log_abort_warning(trigger: tuple[str, str, str], detail_stream=None) -> None:
     """Emit the red abort-warning block: the headline plus `event:`,
     `marker:`, `matched value:`, and the (trimmed) value itself. Used by
-    both the streaming abort path and the post-loop EOF-flush path."""
+    both the streaming abort path and the post-loop EOF-flush path.
+
+    Writes to human stdout (via `_log_human`) AND, if `detail_stream` is
+    not None, mirrors the same lines into the detailed log file so a
+    future operator can `grep "⚠ abort:" log/*.log` to find past aborts.
+    The detail-stream entry is wrapped in an `── ABORT ───` separator
+    matching the `REQUEST`/`RESPONSE` section banners so it's visually
+    distinct from raw upstream payload dumps."""
     et, value, marker = trigger
     display, trimmed = _trim_to_line(value)
     suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
-    _log_human(
+    lines = (
         "⚠ abort: upstream emitted inline tool-call markup; client will retry",
-        "red",
+        f"  event: {et}",
+        f"  marker: {marker!r}",
+        f"  matched value:{suffix}",
+        f"  {display}",
     )
-    _log_human(f"  event: {et}", "red")
-    _log_human(f"  marker: {marker!r}", "red")
-    _log_human(f"  matched value:{suffix}", "red")
-    _log_human(f"  {display}", "red")
+    for line in lines:
+        _log_human(line, "red")
+    if detail_stream is not None:
+        print(f"\n{_separator(f'ABORT  {_ts()}')}", file=detail_stream)
+        for line in lines:
+            print(line, file=detail_stream)
+        detail_stream.flush()
 
 
 async def handle(request: web.Request) -> web.Response | web.StreamResponse:
@@ -791,7 +804,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
 
             if aborted:
                 if not quiet and trigger is not None:
-                    _log_abort_warning(trigger)
+                    _log_abort_warning(trigger, detail_stream)
             else:
                 # The client may have disconnected between the last chunk
                 # write and here — aiohttp raises ClientConnectionResetError
@@ -840,16 +853,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
                     match = _find_inline_tool_call(body_obj)
                     if match is not None:
                         value, marker = match
-                        _log_human(
-                            "⚠ abort: upstream emitted inline tool-call markup; client will retry",
-                            "red",
-                        )
-                        _log_human("  event: response.body", "red")
-                        _log_human(f"  marker: {marker!r}", "red")
-                        display, trimmed = _trim_to_line(value)
-                        suffix = f" (trimmed {trimmed} chars)" if trimmed else ""
-                        _log_human(f"  matched value:{suffix}", "red")
-                        _log_human(f"  {display}", "red")
+                        _log_abort_warning(("response.body", value, marker), detail_stream)
                         log_response(
                             provider, upstream_resp.status,
                             dict(upstream_resp.headers), resp_body,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 from typing import AsyncIterator, Callable
@@ -607,6 +608,49 @@ async def test_abort_on_inline_tool_call_markup_in_output_text_delta(
     assert "matched value:" in out
     # The followup chunk (sent after the bad one) is dropped, not emitted.
     assert "after abort" not in out
+
+
+async def test_abort_block_lands_in_detail_log(
+    running_proxy, capsys, monkeypatch
+):
+    """The abort warning must also be written to the detailed log file
+    so an operator can `grep "⚠ abort:" log/*.log` to find past aborts
+    after the proxy has stopped running. The human stdout emission alone
+    is gone once the process exits."""
+    import trace_llm as t
+    monkeypatch.setattr(t, "_real_stdout", lambda: sys.stdout)
+    marker = t._INLINE_TOOL_CALL_MARKERS[0]
+    safe = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"safe","item_id":"o1"}\n\n'
+    )
+    bad = (
+        b'event: response.output_text.delta\n'
+        b'data: {"delta":"' + marker.encode() + b'","item_id":"o1"}\n\n'
+    )
+    detail = io.StringIO()
+    proxy_url, upstream = await running_proxy(
+        stream_chunks=[safe, bad], detail_stream=detail,
+    )
+    async with ClientSession() as c:
+        r = await c.post(
+            f"{proxy_url}/echo/v1/chat/completions",
+            json={"stream": True, "model": "x"},
+        )
+    assert r.status == 200
+    try:
+        await r.read()
+    except Exception:
+        pass
+    log_text = detail.getvalue()
+    # Distinctive ABORT banner so it's visually separate from REQUEST/RESPONSE.
+    assert "── ABORT" in log_text
+    # Same static text the human stdout block uses — grep-friendly.
+    assert "⚠ abort: upstream emitted inline tool-call markup; client will retry" in log_text
+    assert f"marker: {marker!r}" in log_text
+    # The abort lands AFTER the partial response is logged, so the bad
+    # chunk is still in the detailed log for forensics.
+    assert marker.encode().decode() in log_text
 
 
 async def test_abort_on_inline_tool_call_markup_in_reasoning_text_delta(
