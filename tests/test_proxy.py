@@ -644,7 +644,7 @@ async def test_abort_block_lands_in_detail_log(
         pass
     log_text = detail.getvalue()
     # Distinctive ABORT banner so it's visually separate from REQUEST/RESPONSE.
-    assert "── ABORT" in log_text
+    assert "-- ABORT" in log_text
     # Same static text the human stdout block uses — grep-friendly.
     assert "⚠ abort: upstream emitted inline tool-call markup; client will retry" in log_text
     assert f"marker: {marker!r}" in log_text

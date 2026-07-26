@@ -90,7 +90,7 @@ HOP_BY_HOP = {
 # Logging helpers
 # ---------------------------------------------------------------------------
 
-def _separator(label: str, char: str = "\u2500", width: int = 80) -> str:
+def _separator(label: str, char: str = "-", width: int = 80) -> str:
     pad = width - len(label) - 4
     return f"{char * 2} {label} {char * max(pad, 2)}"
 
@@ -155,7 +155,7 @@ _ANSI_RESET = "\033[0m"
 # Substrings that signal a model is leaking its raw function-call XML into a
 # text payload (reasoning or output) instead of emitting a proper
 # `response.function_call_arguments.done` event.
-_INLINE_TOOL_CALL_MARKERS = ("]<]minimax[>[<tool_call>",)
+_INLINE_TOOL_CALL_MARKERS = ("]<]minimax" + "[>[<tool_call>",)
 
 
 def _real_stdout():
