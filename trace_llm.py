@@ -155,7 +155,10 @@ _ANSI_RESET = "\033[0m"
 # Substrings that signal a model is leaking its raw function-call XML into a
 # text payload (reasoning or output) instead of emitting a proper
 # `response.function_call_arguments.done` event.
-_INLINE_TOOL_CALL_MARKERS = ("]<]minimax" + "[>[<tool_call>",)
+_INLINE_TOOL_CALL_MARKERS = (
+    "]<]minimax" + "[>[<tool_call>",
+    "<｜DSML｜tool_calls>",
+)
 
 
 def _real_stdout():
