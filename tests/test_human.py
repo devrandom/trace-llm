@@ -12,6 +12,7 @@ from trace_llm import (
     _hash_input_item,
     _INLINE_TOOL_CALL_MARKERS,
     _parse_sse_chunk,
+    _state_id_for,
     _system_signature,
     _trim_to_line,
     session_id_for,
@@ -41,6 +42,40 @@ class TestSessionIdFor:
 
     def test_returns_none_on_garbage_header(self):
         assert session_id_for({}, {"x-codex-turn-metadata": "not json"}) is None
+
+
+class TestStateIdFor:
+    def test_scopes_state_by_context_window(self):
+        headers = {
+            "x-codex-turn-metadata": json.dumps({
+                "session_id": "abc",
+                "context_window_id": "ctx1",
+            })
+        }
+        assert _state_id_for({}, headers) == "abc.ctx1"
+
+    def test_same_session_different_contexts_get_different_keys(self):
+        headers = {
+            "x-codex-turn-metadata": json.dumps({
+                "session_id": "abc",
+                "context_window_id": "ctx1",
+            })
+        }
+        preapproval_headers = {
+            "x-codex-turn-metadata": json.dumps({
+                "session_id": "abc",
+                "context_window_id": "ctx2",
+            })
+        }
+        assert _state_id_for({}, headers) != _state_id_for({}, preapproval_headers)
+
+    def test_falls_back_to_session_id_without_context_window(self):
+        body = {"client_metadata": {"session_id": "abc"}}
+        assert _state_id_for(body, {}) == "abc"
+
+    def test_returns_none_without_session_id(self):
+        headers = {"x-codex-turn-metadata": json.dumps({"context_window_id": "ctx1"})}
+        assert _state_id_for({}, headers) is None
 
 
 # ---------- _compute_delta ----------

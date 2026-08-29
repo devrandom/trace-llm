@@ -12,7 +12,7 @@ The project is intentionally flat. There is no source tree or package.
 - `.python-version`, `.envrc` — pin Python 3.12 and export any environment-specific tokens your local providers need.
 - `providers.toml.example` — committed template for the provider routing table (`[providers]` section). Copy to `providers.toml` (gitignored) on first checkout and edit that local copy.
 - `opencode.json` / `opencode.json-sample` — consumer-side provider config showing expected `baseURL` values.
-- `log/` — created at runtime; not committed. Holds per-run JSON traces (`<UTC-timestamp>.log` + `latest.log` symlink) and per-session delta state (`sessions/<session_id>.json`).
+- `log/` — created at runtime; not committed. Holds per-run JSON traces (`<UTC-timestamp>.log` + `latest.log` symlink) and per-session delta state (`sessions/<state-id>.json`).
 
 ## Build, Test, and Development Commands
 
@@ -51,7 +51,7 @@ Tests target three layers: pure helpers (`_mask`, `_try_format_json`, `load_prov
 Stdout gets a separate, human-readable stream alongside the detailed log file. ANSI codes are applied only when stdout is a TTY (so the log file stays clean of escape sequences).
 
 - **Session ID** is read from `request_body["client_metadata"]["session_id"]` (Codex envelope field), with a fallback to parsing the `x-codex-turn-metadata` header. See `session_id_for()` and `log/` for samples.
-- **Per-session state** lives in `log/sessions/<session_id>.json` — `input_hashes` (list of per-item SHA-256 hashes of the last seen `input[]`) plus `system_signature` (canonical JSON of `instructions` + sorted `tools`). Survives proxy restarts. Writes are atomic (tmp + replace) and best-effort (errors swallowed).
+- **Per-session state** lives in `log/sessions/<state-id>.json`, where the state ID is the session ID plus the Codex context window ID when available (to avoid false backtracks across contexts in one session) — `input_hashes` (list of per-item SHA-256 hashes of the last seen `input[]`) plus `system_signature` (canonical JSON of `instructions` + sorted `tools`). Survives proxy restarts. Writes are atomic (tmp + replace) and best-effort (errors swallowed).
 - **Delta trimming**: `_compute_delta(prev_hashes, new_items)` returns the new tail items beyond the prior prefix. If an earlier (non-last) item hash diverges, the char delta is summed and emitted as a backtrack warning.
 - **Backtrack warning**: a red standalone line like `⚠ backtrack: 86 chars changed in earlier context` when the client edits buried context instead of just appending a new turn.
 - **Turn surfacing**: every new input item in a turn is emitted on stdout, in chronological order, not just the last one. `_extract_turn_items(item)` returns a list of `(prefix, text, style)` triples — user text messages yield `("client → agent:", text, "bold")` and tool results (`function_call_output` items) yield `("client tool result:", output, "bold_italic")` so they're visually distinct from user text. A turn that's purely tool-result returns (no new user text) still produces output. Items that aren't recognized (non-dict, empty content, empty output, etc.) are silently skipped.

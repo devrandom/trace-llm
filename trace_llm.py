@@ -244,17 +244,48 @@ def session_id_for(body, headers) -> str | None:
     return None
 
 
-def _session_state_path(log_dir: Path, session_id: str) -> Path:
-    return log_dir / "sessions" / f"{session_id}.json"
+def _state_id_for(body, headers) -> str | None:
+    """Return the state key for a request's input context.
+
+    A session can contain multiple concurrent contexts (for example, Codex
+    pre-approval requests), so the context window is part of the key. Falling
+    back to the session ID preserves state for requests that omit it.
+    """
+    sid = session_id_for(body, headers)
+    if not sid:
+        return None
+
+    candidates = []
+    meta = body.get("client_metadata") if isinstance(body, dict) else None
+    if isinstance(meta, dict):
+        candidates.append(meta.get("x-codex-turn-metadata"))
+    hdr = headers.get("x-codex-turn-metadata") if isinstance(headers, dict) else None
+    candidates.append(hdr)
+
+    for candidate in candidates:
+        try:
+            metadata = json.loads(candidate) if isinstance(candidate, str) else None
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(metadata, dict):
+            continue
+        context_id = metadata.get("context_window_id")
+        if isinstance(context_id, str) and context_id:
+            return f"{sid}.{context_id}"
+    return sid
 
 
-def _load_session_state(log_dir, session_id: str) -> dict:
-    """Load the last seen state for this session. Missing file → empty state.
+def _session_state_path(log_dir: Path, state_id: str) -> Path:
+    return log_dir / "sessions" / f"{state_id}.json"
+
+
+def _load_session_state(log_dir, state_id: str) -> dict:
+    """Load the last seen state for this session context. Missing file → empty state.
 
     Returns a dict that may contain `input_hashes` (list[str]) and
     `system_signature` (str). Missing keys default to safe empty values; an
     unreadable or malformed file also defaults to empty state."""
-    path = _session_state_path(log_dir, session_id)
+    path = _session_state_path(log_dir, state_id)
     if not path.is_file():
         return {"input_hashes": [], "system_signature": ""}
     try:
@@ -272,9 +303,9 @@ def _load_session_state(log_dir, session_id: str) -> dict:
         return {"input_hashes": [], "system_signature": ""}
 
 
-def _save_session_state(log_dir, session_id: str, state: dict) -> None:
+def _save_session_state(log_dir, state_id: str, state: dict) -> None:
     """Atomically write session state. Errors are swallowed (state is best-effort)."""
-    path = _session_state_path(log_dir, session_id)
+    path = _session_state_path(log_dir, state_id)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".json.tmp")
@@ -587,7 +618,8 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
         sid = session_id_for(parsed_body or {}, dict(request.headers))
         new_items = (parsed_body or {}).get("input", []) if isinstance(parsed_body, dict) else []
         if sid and isinstance(new_items, list):
-            state = _load_session_state(log_dir, sid) if log_dir else {"input_hashes": []}
+            state_id = _state_id_for(parsed_body or {}, dict(request.headers))
+            state = _load_session_state(log_dir, state_id) if log_dir and state_id else {"input_hashes": []}
             prev_hashes = state.get("input_hashes", [])
             delta_items, backtrack_chars = _compute_delta(prev_hashes, new_items)
             if backtrack_chars:
@@ -626,7 +658,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             if log_dir:
                 meta = (parsed_body or {}).get("client_metadata") if isinstance(parsed_body, dict) else None
                 turn_id = meta.get("turn_id") if isinstance(meta, dict) else None
-                _save_session_state(log_dir, sid, {
+                _save_session_state(log_dir, state_id, {
                     "input_hashes": [_hash_input_item(i) for i in new_items],
                     "last_turn_id": turn_id,
                     "system_signature": new_sig,
