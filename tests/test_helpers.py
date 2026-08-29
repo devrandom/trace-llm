@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import argparse
+
 import pytest
 
-from trace_llm import _mask, _try_format_json, load_providers
+from trace_llm import _mask, _try_format_json, _parse_size, _RotatingLog, load_providers
 
 
 class TestMask:
@@ -74,3 +76,63 @@ class TestLoadProviders:
         # load_providers coerces all values through str(); pin that behavior.
         path = self._write(tmp_path, "[providers]\nn = 42\n")
         assert load_providers(path) == {"n": "42"}
+
+
+class TestParseSize:
+    def test_plain_bytes(self):
+        assert _parse_size("1024") == 1024
+
+    def test_lowercase_suffixes(self):
+        assert _parse_size("1k") == 1024
+        assert _parse_size("2mb") == 2 * 1024 * 1024
+
+    def test_uppercase_suffixes(self):
+        assert _parse_size("1K") == 1024
+        assert _parse_size("1G") == 1024**3
+
+    def test_fractional(self):
+        assert _parse_size("1.5K") == 1536
+
+    def test_invalid_rejected(self):
+        with pytest.raises(argparse.ArgumentTypeError):
+            _parse_size("banana")
+        with pytest.raises(argparse.ArgumentTypeError):
+            _parse_size("10x")
+
+
+class TestRotatingLog:
+    def _dated(self, log_dir):
+        return [p for p in log_dir.iterdir() if p.name != "latest.log"]
+
+    def test_does_not_rotate_below_limit(self, tmp_path):
+        log = _RotatingLog(tmp_path, max_size=1000, keep=3)
+        log.write("hello")
+        log.flush()
+        log.close()
+        assert len(self._dated(tmp_path)) == 1
+
+    def test_rotates_and_prunes_to_keep(self, tmp_path):
+        log = _RotatingLog(tmp_path, max_size=10, keep=3)
+        for _ in range(20):
+            log.write("x" * 100)
+        log.flush()
+        log.close()
+        assert len(self._dated(tmp_path)) == 3
+        # latest.log symlink still present and resolves to a rotated file
+        latest = tmp_path / "latest.log"
+        assert latest.is_symlink()
+        assert latest.resolve().name in {p.name for p in self._dated(tmp_path)}
+
+    def test_prunes_existing_logs_on_startup(self, tmp_path):
+        for ts in ("2026-01-01T010203", "2026-01-01T010204", "2026-01-01T010205"):
+            (tmp_path / f"{ts}.log").write_text("x")
+        _RotatingLog(tmp_path, max_size=1000, keep=2).close()
+        assert len(self._dated(tmp_path)) == 2
+        assert (tmp_path / "2026-01-01T010203.log").exists() is False
+
+    def test_keep_zero_means_at_least_one(self, tmp_path):
+        (tmp_path / "2026-01-01T010203.log").write_text("x")
+        log = _RotatingLog(tmp_path, max_size=1000, keep=0)
+        log.write("hello")
+        log.close()
+        assert len(self._dated(tmp_path)) == 1

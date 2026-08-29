@@ -20,6 +20,7 @@ Usage:
     python trace-llm.py                    # start on port 8080
     python trace-llm.py --port 9090        # custom port
     python trace-llm.py --quiet            # disable stdout logging
+    python trace-llm.py --max-log-size 50MB --keep-logs 20   # cap log size + retained files
 
 Configure OpenCode (opencode.json):
     {
@@ -38,6 +39,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import sys
 import time
 import tomllib
@@ -954,6 +956,10 @@ def main() -> None:
     parser.add_argument("--providers", default=str(Path(__file__).parent / "providers.toml"), help="Providers TOML config (default: ./providers.toml)")
     parser.add_argument("--log-dir", default=str(Path(__file__).parent / "log"), help="Directory for per-run log files (default: ./log)")
     parser.add_argument("--no-log-dir", action="store_true", help="Disable file logging (stdout only)")
+    parser.add_argument("--max-log-size", type=_parse_size, default=_LOG_MAX_SIZE_DEFAULT,
+                        help="Rotate the active log file once it exceeds this size (e.g. 100MB; default: 100MB)")
+    parser.add_argument("--keep-logs", type=int, default=_LOG_KEEP_DEFAULT,
+                        help="Retain at most this many log files, pruning older ones (default: 5)")
     args = parser.parse_args()
 
     try:
@@ -976,16 +982,10 @@ def main() -> None:
             log_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             raise SystemExit(f"Error: could not create log directory '{log_dir}': {e}")
-        timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%S")
-        log_path = log_dir / f"{timestamp}.log"
-        log_file = open(log_path, "w", buffering=1)
-        latest = log_dir / "latest.log"
-        if latest.is_symlink() or latest.exists():
-            latest.unlink()
-        latest.symlink_to(log_path.name)
+        log_file = _RotatingLog(log_dir, args.max_log_size, args.keep_logs)
         sys.stdout = _TeeWriter(original_stdout, log_file)
         sys.stderr = _TeeWriter(original_stderr, log_file)
-        print(f"Logging to: {log_path}")
+        print(f"Logging to: {log_file.path} (rotate at {args.max_log_size} bytes, keep up to {args.keep_logs})")
 
     try:
         providers = load_providers(args.providers)
@@ -1042,6 +1042,123 @@ class _TeeWriter:
                 s.flush()
             except Exception:
                 pass
+
+
+_LOG_NAME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}(?:-\d+)?\.log\Z")
+_LOG_KEEP_DEFAULT = 5
+_LOG_MAX_SIZE_DEFAULT = 100 * 1024 * 1024  # 100 MB
+
+
+def _parse_size(value: str) -> int:
+    """Parse a human size like '5MB', '1G', or '4096' into bytes."""
+    s = value.strip().lower()
+    num = ""
+    suffix = ""
+    for ch in s:
+        if ch.isdigit() or ch == ".":
+            num += ch
+        else:
+            suffix += ch
+    if not num:
+        raise argparse.ArgumentTypeError(f"invalid size: {value!r}")
+    scale = {"": 1, "b": 1, "k": 1024, "kb": 1024, "m": 1024**2, "mb": 1024**2,
+             "g": 1024**3, "gb": 1024**3}
+    if suffix not in scale:
+        raise argparse.ArgumentTypeError(f"invalid size suffix: {value!r}")
+    return int(float(num) * scale[suffix])
+
+
+class _RotatingLog:
+    """File-like log sink that rotates to a fresh timestamped file once the
+    active file exceeds max_size, and prunes old proxy log files so at most
+    `keep` are retained. Keeps latest.log pointing at the active file.
+    """
+
+    def __init__(self, log_dir: Path, max_size: int, keep: int) -> None:
+        self._log_dir = log_dir
+        self._max_size = max_size
+        self._keep = max(1, keep)
+        self._bytes = 0
+        self._path: Path | None = None
+        self._base: str | None = None
+        self._seq: int | None = None
+        self._file = self._open()
+
+    @property
+    def path(self) -> Path:
+        assert self._path is not None
+        return self._path
+
+    def _max_suffix(self, base: str) -> int:
+        best = 0
+        for p in self._log_dir.glob(f"{base}-*.log"):
+            m = re.match(rf"{re.escape(base)}-(\d+)\.log\Z", p.name)
+            if m:
+                best = max(best, int(m.group(1)))
+        return best
+
+    def _next_path(self) -> Path:
+        base = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%S")
+        if base != self._base or self._seq is None:
+            # Seed from the largest existing suffix so we never collide with
+            # (or shadow) files from a prior run in the same second, then keep
+            # incrementing so filenames stay strictly ordered by creation time.
+            self._base = base
+            self._seq = self._max_suffix(base) + 1
+        path = self._log_dir / f"{base}-{self._seq}.log"
+        self._seq += 1
+        return path
+
+    def _open(self) -> object:
+        path = self._next_path()
+        f = open(path, "w", buffering=1)
+        self._path = path
+        self._bytes = 0
+        latest = self._log_dir / "latest.log"
+        if latest.is_symlink() or latest.exists():
+            latest.unlink()
+        latest.symlink_to(path.name)
+        self._prune()
+        return f
+
+    def write(self, data) -> int:
+        self._file.write(data)
+        self._bytes += len(data)
+        if self._max_size and self._bytes >= self._max_size:
+            self.rotate()
+        return len(data)
+
+    def flush(self) -> None:
+        self._file.flush()
+
+    def rotate(self) -> None:
+        self._file.close()
+        self._file = self._open()
+
+    def _log_sort_key(self, path: Path) -> tuple[str, int]:
+        name = path.name[:-4]  # strip ".log"
+        if "-" in name:
+            base, _, num = name.rpartition("-")
+            try:
+                return (base, int(num))
+            except ValueError:
+                return (name, -1)
+        return (name, -1)
+
+    def _prune(self) -> None:
+        candidates = [
+            p for p in self._log_dir.iterdir()
+            if p.is_file() and _LOG_NAME_RE.match(p.name)
+        ]
+        candidates.sort(key=self._log_sort_key, reverse=True)
+        for old in candidates[self._keep:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        self._file.close()
 
 
 if __name__ == "__main__":
