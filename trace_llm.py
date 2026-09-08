@@ -156,6 +156,50 @@ def _trimmed_body(
     return json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
 
 
+def _strip_response_echo(body: bytes) -> bytes:
+    """For non-streaming JSON responses, remove instructions/tools echoed back
+    from the request. For SSE bodies, replace instructions/tools in
+    response.completed payloads with a short marker."""
+    try:
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return body
+    if not isinstance(parsed, dict):
+        return body
+    # Non-streaming: top-level response object.
+    if "instructions" in parsed or "tools" in parsed:
+        changed = False
+        for key in ("instructions", "tools"):
+            if key in parsed:
+                parsed[key] = f"<echoed from request, {len(json.dumps(parsed[key]))} chars>"
+                changed = True
+        if changed:
+            return json.dumps(parsed, ensure_ascii=False).encode("utf-8")
+    # SSE: each data: line with a response object.
+    lines = body.decode("utf-8", errors="replace").split("\n")
+    out_lines = []
+    for line in lines:
+        if line.startswith("data: ") and '"instructions"' in line:
+            payload = _parse_sse_json(line[6:])
+            if payload and isinstance(payload.get("response"), dict):
+                resp = payload["response"]
+                if "instructions" in resp:
+                    resp["instructions"] = f"<echoed, {len(resp['instructions'])} chars>"
+                if "tools" in resp:
+                    resp["tools"] = f"<echoed, {len(json.dumps(resp['tools']))} tools>"
+                out_lines.append("data: " + json.dumps(payload, ensure_ascii=False))
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines).encode("utf-8")
+
+
+def _parse_sse_json(text: str) -> dict | None:
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
 def log_response(provider: str, status: int, headers: dict, body: bytes | None, elapsed_ms: float, detail_stream=None) -> None:
     """Write detailed JSON response log. Goes to detail_stream if provided, else stdout."""
     out = detail_stream if detail_stream is not None else sys.stdout
@@ -165,7 +209,7 @@ def log_response(provider: str, status: int, headers: dict, body: bytes | None, 
         if val:
             print(f"  {h}: {val}", file=out)
     if body:
-        print(f"\n{_try_format_json(body)}", file=out)
+        print(f"\n{_try_format_json(_strip_response_echo(body))}", file=out)
     out.flush()
 
 
