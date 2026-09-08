@@ -2,4 +2,4 @@
 
 ## Proxy
 
-- [ ] Delta-trim the detailed log to avoid O(n²) log size across a session. Currently `log_request` writes the full request body (entire `input[]` history) on every request. Should write only new `input[]` items beyond the prior prefix plus an elision marker (count + hash), reusing the existing `_compute_delta` and per-session state tracking. The trajectory analyzer must be updated to handle the trimmed format.
+- [x] Delta-trim the detailed log to avoid O(n²) log size across a session. `log_request` now writes only new `input[]` items beyond the prior prefix plus a `__delta__` marker (elided count + total), reusing the existing `_compute_delta` and per-session state tracking. Session state is now computed unconditionally when `log_dir` is available (not just when `--quiet` is off). The trajectory analyzer already deduplicates by `call_id` so it handles the trimmed format without changes.

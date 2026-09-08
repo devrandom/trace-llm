@@ -114,8 +114,17 @@ def _ts() -> str:
     return datetime.now(timezone.utc).strftime("%H:%M:%S.%f")[:-3]
 
 
-def log_request(provider: str, method: str, url: str, headers: dict, body: bytes | None, detail_stream=None) -> None:
-    """Write detailed JSON request log. Goes to detail_stream if provided, else stdout."""
+def log_request(
+    provider: str, method: str, url: str, headers: dict, body: bytes | None,
+    detail_stream=None, delta_offset: int = 0, delta_items: list | None = None,
+    parsed_body: dict | None = None,
+) -> None:
+    """Write detailed JSON request log. Goes to detail_stream if provided, else stdout.
+
+    When delta info is available (delta_offset > 0 and delta_items is not None),
+    writes a delta-trimmed body: only the new input[] items plus an elision
+    marker, to avoid O(n²) log growth across a session.
+    """
     out = detail_stream if detail_stream is not None else sys.stdout
     print(f"\n{_separator(f'REQUEST  [{provider}] {_ts()}')}", file=out)
     print(f"{method} {url}", file=out)
@@ -124,8 +133,20 @@ def log_request(provider: str, method: str, url: str, headers: dict, body: bytes
         if val:
             print(f"  {h}: {_mask(val) if h in SECRET_HEADERS else val}", file=out)
     if body:
-        print(f"\n{_try_format_json(body)}", file=out)
+        trimmed = _trimmed_body(parsed_body, delta_offset, delta_items or [])
+        print(f"\n{_try_format_json(trimmed if trimmed is not None else body)}", file=out)
     out.flush()
+
+
+def _trimmed_body(parsed_body: dict | None, delta_offset: int, delta_items: list) -> bytes | None:
+    """Return a JSON body with input[] delta-trimmed, or None if not applicable."""
+    if not parsed_body or delta_offset == 0:
+        return None
+    trimmed = dict(parsed_body)
+    total = len(trimmed.get("input", []))
+    trimmed["input"] = delta_items
+    trimmed["__delta__"] = {"elided": delta_offset, "total": total}
+    return json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
 
 
 def log_response(provider: str, status: int, headers: dict, body: bytes | None, elapsed_ms: float, detail_stream=None) -> None:
@@ -605,9 +626,6 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
 
     req_body = await request.read()
 
-    # Detailed JSON log (always written, even when human output is quiet).
-    log_request(provider, request.method, upstream_url, dict(request.headers), req_body, detail_stream)
-
     parsed_body: dict | None = None
     if req_body:
         try:
@@ -615,15 +633,47 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
 
+    # Session delta computation: always run when we have log_dir, regardless
+    # of quiet. The delta info is used both for the detailed log (to avoid
+    # O(n²) body writes) and for human output.
+    sid = session_id_for(parsed_body or {}, dict(request.headers))
+    new_items = (parsed_body or {}).get("input", []) if isinstance(parsed_body, dict) else []
+    delta_items: list = []
+    backtrack_chars = 0
+    state_id: str | None = None
+    state: dict = {"input_hashes": [], "system_signature": ""}
+    if sid and isinstance(new_items, list):
+        state_id = _state_id_for(parsed_body or {}, dict(request.headers))
+        state = _load_session_state(log_dir, state_id) if log_dir and state_id else {"input_hashes": [], "system_signature": ""}
+        prev_hashes = state.get("input_hashes", [])
+        delta_items, backtrack_chars = _compute_delta(prev_hashes, new_items)
+
+    # Detailed JSON log (always written, even when human output is quiet).
+    # When we have session delta info, write a delta-trimmed body to avoid
+    # O(n²) log growth.
+    log_request(
+        provider, request.method, upstream_url, dict(request.headers), req_body,
+        detail_stream,
+        delta_offset=len(new_items) - len(delta_items) if delta_items else 0,
+        delta_items=delta_items,
+        parsed_body=parsed_body,
+    )
+
+    # Save session state for delta tracking (needed for both detail log
+    # trimming and human output on subsequent turns).
+    if sid and isinstance(new_items, list) and state_id and log_dir:
+        new_sig = _system_signature(parsed_body)
+        meta = (parsed_body or {}).get("client_metadata") if isinstance(parsed_body, dict) else None
+        turn_id = meta.get("turn_id") if isinstance(meta, dict) else None
+        _save_session_state(log_dir, state_id, {
+            "input_hashes": [_hash_input_item(i) for i in new_items],
+            "last_turn_id": turn_id,
+            "system_signature": new_sig,
+        })
+
     # Human-oriented output: session delta + backtrack warning.
     if not quiet:
-        sid = session_id_for(parsed_body or {}, dict(request.headers))
-        new_items = (parsed_body or {}).get("input", []) if isinstance(parsed_body, dict) else []
         if sid and isinstance(new_items, list):
-            state_id = _state_id_for(parsed_body or {}, dict(request.headers))
-            state = _load_session_state(log_dir, state_id) if log_dir and state_id else {"input_hashes": []}
-            prev_hashes = state.get("input_hashes", [])
-            delta_items, backtrack_chars = _compute_delta(prev_hashes, new_items)
             if backtrack_chars:
                 _log_human(f"⚠ backtrack: {backtrack_chars} chars changed in earlier context", "red")
             # Surface the static system context (`instructions` + `tools`).
@@ -657,14 +707,6 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             for item in delta_items:
                 for prefix, txt, style in _extract_turn_items(item):
                     _log_human(f"{prefix}\n{txt}", style)
-            if log_dir:
-                meta = (parsed_body or {}).get("client_metadata") if isinstance(parsed_body, dict) else None
-                turn_id = meta.get("turn_id") if isinstance(meta, dict) else None
-                _save_session_state(log_dir, state_id, {
-                    "input_hashes": [_hash_input_item(i) for i in new_items],
-                    "last_turn_id": turn_id,
-                    "system_signature": new_sig,
-                })
 
     t0 = time.monotonic()
 
