@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import re
 import sys
@@ -394,6 +395,10 @@ def _item_canonical(item: dict) -> str:
     return json.dumps(item, sort_keys=True, separators=(",", ":"))
 
 
+def _hash_str(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def _compute_delta(prev_items: list[dict], new_items: list[dict]) -> tuple[list, int, int]:
     """Compare new_items to the prior full list of input items.
 
@@ -715,6 +720,22 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
     # When we have session delta info, write a delta-trimmed body to avoid
     # O(n²) log growth.
     backtrack_info = None
+    meta_changes = []
+    if parsed_body:
+        prev_instr = state.get("instructions_hash", "")
+        curr_instr = _hash_str(str(parsed_body.get("instructions", "")))
+        if prev_instr and prev_instr != curr_instr:
+            meta_changes.append("instructions_changed")
+        prev_tools = state.get("tools_hash", "")
+        curr_tools = _hash_str(json.dumps(
+            sorted(
+                t.get("name", "") for t in parsed_body.get("tools", [])
+                if isinstance(t, dict)
+            )
+        ))
+        if prev_tools and prev_tools != curr_tools:
+            meta_changes.append("tools_changed")
+
     if backtrack_index >= 0:
         prev_items = state.get("input_items", [])
         backtrack_info = {
@@ -723,6 +744,10 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             "old": _item_canonical(prev_items[backtrack_index])[:500] if backtrack_index < len(prev_items) else "",
             "new": _item_canonical(new_items[backtrack_index])[:500] if backtrack_index < len(new_items) else "",
         }
+    if meta_changes:
+        if backtrack_info is None:
+            backtrack_info = {"index": -1, "chars": 0, "old": "", "new": ""}
+        backtrack_info["meta_changes"] = meta_changes
     log_request(
         provider, request.method, upstream_url, dict(request.headers), req_body,
         detail_stream,
@@ -742,6 +767,13 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
             "input_items": new_items,
             "last_turn_id": turn_id,
             "system_signature": new_sig,
+            "instructions_hash": _hash_str(str((parsed_body or {}).get("instructions", ""))),
+            "tools_hash": _hash_str(json.dumps(
+                sorted(
+                    t.get("name", "") for t in (parsed_body or {}).get("tools", [])
+                    if isinstance(t, dict)
+                )
+            )),
         })
 
     # Human-oriented output: session delta + backtrack warning.

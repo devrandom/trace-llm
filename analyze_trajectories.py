@@ -907,14 +907,23 @@ def build_evidence(
                 prev_ratio = prev_turn.cache_ratio
                 curr_ratio = turn.cache_ratio
                 if prev_ratio > 0.8 and curr_ratio < prev_ratio - 0.2:
+                    # Check instructions/tools changes first — these sit before
+                    # input[] in the tokenized prompt, so any change breaks
+                    # the entire prefix cache.
+                    meta_changes = []
+                    if prev_turn.instructions_hash != turn.instructions_hash:
+                        meta_changes.append("instructions_changed")
+                    if prev_turn.tools_hash != turn.tools_hash:
+                        meta_changes.append("tools_changed")
+
                     if turn.backtrack_index >= 0:
-                        # Proxy-reported backtrack.
                         cache_breaks.append({
                             "turn": turn.index,
                             "prev_ratio": round(prev_ratio, 3),
                             "curr_ratio": round(curr_ratio, 3),
                             "input_tokens": turn.input_tokens,
                             "wasted_tokens": round(turn.input_tokens * (1 - curr_ratio)),
+                            "meta_changes": meta_changes,
                             "divergence": {
                                 "item_index": turn.backtrack_index,
                                 "total_prev": turn.delta_elided + len(turn.input_hashes),
@@ -925,7 +934,6 @@ def build_evidence(
                             },
                         })
                     elif not turn.is_delta_trimmed and not prev_turn.is_delta_trimmed:
-                        # Full-body comparison.
                         divergence = _find_divergence(prev_turn, turn)
                         is_compaction = (
                             divergence["item_index"] == 0
@@ -938,8 +946,20 @@ def build_evidence(
                                 "curr_ratio": round(curr_ratio, 3),
                                 "input_tokens": turn.input_tokens,
                                 "wasted_tokens": round(turn.input_tokens * (1 - curr_ratio)),
+                                "meta_changes": meta_changes,
                                 "divergence": divergence,
                             })
+                    elif meta_changes:
+                        # Delta-trimmed turn with a system-prompt or toolset change.
+                        cache_breaks.append({
+                            "turn": turn.index,
+                            "prev_ratio": round(prev_ratio, 3),
+                            "curr_ratio": round(curr_ratio, 3),
+                            "input_tokens": turn.input_tokens,
+                            "wasted_tokens": round(turn.input_tokens * (1 - curr_ratio)),
+                            "meta_changes": meta_changes,
+                            "divergence": {"item_index": -1, "old": "", "new": "", "source": "meta_only"},
+                        })
             prev_turn = turn
 
         task = ""
