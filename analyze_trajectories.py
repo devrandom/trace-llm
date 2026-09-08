@@ -366,6 +366,7 @@ def _process_request_body(lines: list[str], turn: Turn, state: dict[str, Any]) -
                     text = _extract_text(item.get("content"))
                     if text.strip():
                         state["first_user_by_session"][turn.session_id] = text
+                        turn.first_user_text = text
                         break
     input_items = body.get("input", [])
     if not isinstance(input_items, list):
@@ -934,16 +935,18 @@ def build_evidence(
             "cache_breaks": cache_breaks,
         })
 
-    total_input = sum(t.input_tokens for t in analysis.turns)
-    total_cached = sum(t.cached_tokens for t in analysis.turns)
-    total_output = sum(t.output_tokens for t in analysis.turns)
-    total_reasoning = sum(t.reasoning_tokens for t in analysis.turns)
-    lats = [t.elapsed_ms or 0 for t in analysis.turns]
+    # Overview totals must reflect the repo-filtered turns, not all turns.
+    filtered_turns = [t for turns in turns_by_session.values() for t in turns]
+    total_input = sum(t.input_tokens for t in filtered_turns)
+    total_cached = sum(t.cached_tokens for t in filtered_turns)
+    total_output = sum(t.output_tokens for t in filtered_turns)
+    total_reasoning = sum(t.reasoning_tokens for t in filtered_turns)
+    lats = [t.elapsed_ms or 0 for t in filtered_turns]
 
     return {
         "repo": repo,
         "overview": {
-            "total_turns": len(analysis.turns),
+            "total_turns": len(filtered_turns),
             "total_sessions": len(turns_by_session),
             "input_tokens": total_input,
             "cached_tokens": total_cached,

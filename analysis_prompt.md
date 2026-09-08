@@ -6,8 +6,8 @@ Analyze the evidence for:
 
 1. **Stuck points** — places where the agent repeated the same or similar tool
    calls without making progress, entered tool-only loops, or oscillated between
-   two states. Look for repeated_calls with high counts, close_repetitions, and
-   long tool_only_streaks.
+   two states. Look for `repeated_calls` with high counts and long
+   `tool_only_streaks`.
 
 2. **Re-derivation** — places where the agent re-read a file it had already
    read, re-ran a command it had already run, or re-discovered a fact that
@@ -35,8 +35,10 @@ Analyze the evidence for:
    >50% and the entire context is rebuilt — that is expected).
 
 For each finding:
-- Cite specific session IDs and turn numbers.
-- State a root-cause hypothesis.
+- Cite specific session IDs and turn numbers (session IDs in the evidence may
+  be real or anonymized hashes — use them as-is).
+- State a root-cause hypothesis. If the evidence does not support a specific
+  hypothesis, label it as low confidence or omit the finding entirely.
 - Propose a concrete optimization: a project memory record, an AGENTS.md
   improvement, a tool improvement, a workflow change, or a prompt change.
 - Rate confidence: high (multiple sessions), medium (one session, repeated
