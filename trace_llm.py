@@ -157,25 +157,23 @@ def _trimmed_body(
 
 
 def _strip_response_echo(body: bytes) -> bytes:
-    """For non-streaming JSON responses, remove instructions/tools echoed back
-    from the request. For SSE bodies, replace instructions/tools in
-    response.completed payloads with a short marker."""
+    """Strip instructions/tools echoed back from the request in response bodies.
+
+    For non-streaming JSON responses, replaces top-level instructions/tools.
+    For SSE bodies, replaces instructions/tools in response.* event payloads.
+    """
     try:
         parsed = json.loads(body)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return body
-    if not isinstance(parsed, dict):
-        return body
-    # Non-streaming: top-level response object.
-    if "instructions" in parsed or "tools" in parsed:
-        changed = False
-        for key in ("instructions", "tools"):
-            if key in parsed:
-                parsed[key] = f"<echoed from request, {len(json.dumps(parsed[key]))} chars>"
-                changed = True
-        if changed:
+        if isinstance(parsed, dict) and ("instructions" in parsed or "tools" in parsed):
+            for key in ("instructions", "tools"):
+                if key in parsed:
+                    parsed[key] = f"<echoed from request, {len(json.dumps(parsed[key]))} chars>"
             return json.dumps(parsed, ensure_ascii=False).encode("utf-8")
-    # SSE: each data: line with a response object.
+        return body
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        pass
+
+    # SSE body: process line by line.
     lines = body.decode("utf-8", errors="replace").split("\n")
     out_lines = []
     for line in lines:

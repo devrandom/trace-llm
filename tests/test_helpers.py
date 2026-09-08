@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 
 import pytest
 
-from trace_llm import _mask, _try_format_json, _parse_size, _RotatingLog, load_providers
+from trace_llm import _mask, _try_format_json, _parse_size, _RotatingLog, load_providers, _strip_response_echo
 
 
 class TestMask:
@@ -47,6 +48,59 @@ class TestTryFormatJson:
     def test_empty_bytes(self):
         out = _try_format_json(b"")
         assert out == ""
+
+
+class TestStripResponseEcho:
+    def _sse_body(self, instructions: str, tools: list | None = None) -> bytes:
+        payload = {
+            "response": {
+                "id": "resp_test123",
+                "instructions": instructions,
+                "tools": tools or [],
+                "status": "completed",
+                "output": [{"type": "message", "content": [{"text": "hello"}]}],
+            },
+            "type": "response.completed",
+        }
+        return f"event: response.completed\ndata: {json.dumps(payload)}\n\n".encode()
+
+    def test_sse_instructions_stripped(self):
+        body = self._sse_body("You are a coding agent. " * 100)
+        result = _strip_response_echo(body).decode()
+        assert "You are a coding agent" not in result
+        assert "<echoed," in result
+        assert "hello" in result  # output preserved
+
+    def test_sse_without_instructions_unchanged(self):
+        payload = {"response": {"id": "r", "output": []}, "type": "response.created"}
+        body = f"data: {json.dumps(payload)}\n\n".encode()
+        assert _strip_response_echo(body) == body
+
+    def test_non_streaming_json_stripped(self):
+        body = json.dumps({
+            "id": "resp_test",
+            "instructions": "You are a coding agent.",
+            "tools": [{"name": "x"}],
+            "output": [],
+        }).encode()
+        parsed = json.loads(_strip_response_echo(body))
+        assert "<echoed from request" in parsed["instructions"]
+        assert "<echoed" in parsed["tools"]
+
+    def test_invalid_json_passthrough(self):
+        body = b"not json"
+        assert _strip_response_echo(body) == body
+
+    def test_multi_event_sse_all_stripped(self):
+        instr = "x" * 5000
+        events = []
+        for etype in ("response.created", "response.completed"):
+            payload = {"response": {"id": "r", "instructions": instr}, "type": etype}
+            events.append(f"event: {etype}\ndata: {json.dumps(payload)}\n")
+        body = "\n".join(events).encode()
+        result = _strip_response_echo(body).decode()
+        assert result.count("<echoed, 5000 chars>") == 2
+        assert "xxxxx" not in result
 
 
 class TestLoadProviders:
