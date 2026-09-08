@@ -882,8 +882,10 @@ def build_evidence(
             streaks.append({"start": streak_start, "end": session_turns[-1].index, "length": len(session_turns) - streak_start})
 
         # Cache-break detection: compare consecutive turns for ratio drops.
-        # Filter out compactions/restarts (dramatic input shrink + item 0 divergence)
-        # to focus on mid-session breakage where cache could have been preserved.
+        # Only compare turns with full (non-delta-trimmed) bodies — delta-trimmed
+        # bodies have misaligned input_hashes, so hash comparison is meaningless.
+        # Compaction/restart breaks (dramatic input shrink + item 0 divergence)
+        # are also excluded.
         cache_breaks = []
         prev_turn: Turn | None = None
         for turn in session_turns:
@@ -891,6 +893,9 @@ def build_evidence(
                 prev_ratio = prev_turn.cache_ratio
                 curr_ratio = turn.cache_ratio
                 if prev_ratio > 0.8 and curr_ratio < prev_ratio - 0.2:
+                    if turn.is_delta_trimmed or prev_turn.is_delta_trimmed:
+                        prev_turn = turn
+                        continue
                     divergence = _find_divergence(prev_turn, turn)
                     is_compaction = (
                         divergence["item_index"] == 0
