@@ -1,0 +1,14 @@
+# Configuration for the trajectory analysis LLM pipeline.
+# Used by analyze_trajectories.py --report
+
+# Bearer token for the inference gateway.
+# Read from the environment at runtime; never stored here.
+token_env_var: DEV1_TOKEN
+
+# Model to use for analysis. Must be served by the gateway.
+model: glm-5.3-flash
+
+# API endpoint (OpenAI Responses API compatible).
+# Use the direct URL or the local proxy URL.
+api_base_url: https://dev1.ycluster.net/v1
+# api_base_url: http://localhost:8080/dev1

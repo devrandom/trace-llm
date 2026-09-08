@@ -2,11 +2,24 @@
 
 A short contributor guide for the LLM Tracing Proxy — a small aiohttp-based reverse proxy that routes requests to upstream LLM providers and logs full request/response traffic.
 
+## Trace Privacy Boundary
+
+Do not add information from another repository into this repository. Captured
+trajectories may reference many local projects; analyzer code and committed
+reports must redact repository names, paths, commands, prompts, session IDs,
+and other identifying content before storing or displaying them in this repo.
+Use stable anonymous labels or hashes when aggregate analysis needs to correlate
+findings. Keep external details only as short-lived, non-committed artifacts if
+absolutely necessary.
+
 ## Project Structure & Module Organization
 
 The project is intentionally flat. There is no source tree or package.
 
 - `trace_llm.py` — single-file async proxy (~1010 lines). Public surface: `load_providers(path)`, `route(path, providers)`, `make_app(providers, quiet, detail_stream=None, log_dir=None)`, `main()`, `session_id_for(body, headers)`. Private helpers (`_mask`, `_try_format_json`, `_ts`, `_separator`) format the detailed JSON log; `_format_human`, `_log_human`, `_compute_delta`, `_parse_sse_chunk` drive the human-oriented stdout output. `_TeeWriter` mirrors stdout to a per-run log file when `--log-dir` is enabled. `_log_abort_warning` writes to human stdout (red block) AND mirrors the same lines into the detail log under a `-- ABORT ---` banner, so `grep "⚠ abort:" log/*.log` surfaces past aborts after the proxy exits.
+- `analyze_trajectories.py` — stdlib-only CLI that streams detailed logs and emits anonymized aggregate trajectory reports. Do not add report modes that persist raw prompts, commands, paths, repository names, or session IDs from captured work.
+- `docs/design/trajectory-analysis.md` — design notes for the trajectory analyzer.
+- `docs/design/trajectory-analysis-pipeline.md` — design for the Python + LLM trajectory analysis pipeline (`--repo`, `--evidence`, `--report`).
 - `tests/` — pytest suite (`test_helpers.py`, `test_routing.py`, `test_proxy.py`, `test_human.py`).
 - `pyproject.toml` — dependency manifest (Python ≥ 3.12, `aiohttp`) plus the `[dependency-groups] dev` group (`pytest`, `pytest-asyncio`) and `[tool.pytest.ini_options]` (`asyncio_mode = "auto"`). Locked in `uv.lock`.
 - `.python-version`, `.envrc` — pin Python 3.12 and export any environment-specific tokens your local providers need.
