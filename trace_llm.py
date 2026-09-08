@@ -144,12 +144,19 @@ def _trimmed_body(
     parsed_body: dict | None, delta_offset: int, delta_items: list,
     backtrack: dict | None = None,
 ) -> bytes | None:
-    """Return a JSON body with input[] delta-trimmed, or None if not applicable."""
+    """Return a JSON body with input[] delta-trimmed, or None if not applicable.
+    Also strips instructions and tools to short markers — they are identical
+    across turns (changes are tracked via meta_changes) and just bloat the log."""
     if not parsed_body or delta_offset == 0:
         return None
     trimmed = dict(parsed_body)
     total = len(trimmed.get("input", []))
     trimmed["input"] = delta_items
+    if "instructions" in trimmed:
+        trimmed["instructions"] = f"<static, {len(trimmed['instructions'])} chars>"
+    if "tools" in trimmed:
+        tools_count = len(trimmed["tools"]) if isinstance(trimmed["tools"], list) else 0
+        trimmed["tools"] = f"<static, {tools_count} tools>"
     marker: dict = {"elided": delta_offset, "total": total}
     if backtrack:
         marker["backtrack"] = backtrack
