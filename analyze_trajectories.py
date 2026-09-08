@@ -55,10 +55,22 @@ class Turn:
     calls: list[ToolCall] = field(default_factory=list)
     outputs: list[ToolOutput] = field(default_factory=list)
     first_user_text: str = ""
+    instructions_hash: str = ""
+    tools_hash: str = ""
+    tool_names: list[str] = field(default_factory=list)
+    is_delta_trimmed: bool = False
+    delta_elided: int = 0
+    input_item_count: int = 0
+    input_hashes: list[str] = field(default_factory=list)
+    input_previews: list[str] = field(default_factory=list)
 
     @property
     def total_tokens(self) -> int:
         return self.input_tokens + self.output_tokens
+
+    @property
+    def cache_ratio(self) -> float:
+        return self.cached_tokens / self.input_tokens if self.input_tokens else 0
 
 
 @dataclass
@@ -87,6 +99,33 @@ _RESPONSE_RE = re.compile(
     r"^-- RESPONSE\s+(\d+)\s+\[([^]]+)\].*?\((\d+)ms\)"
 )
 _REPO_RE = re.compile(r"/home/user/proj/([^/\s]+)")
+
+
+def _item_preview(item: Any, limit: int = 200) -> str:
+    """Extract a short human-readable preview of an input[] item for cache-break diffing."""
+    if not isinstance(item, dict):
+        return str(item)[:limit]
+    item_type = item.get("type", "")
+    role = item.get("role", "")
+    if item_type == "message":
+        text = _extract_text(item.get("content"))
+        label = f"[{role}]" if role else "[message]"
+        return f"{label} {text[:limit]}"
+    if item_type == "function_call":
+        name = item.get("name", "?")
+        args = item.get("arguments", "")
+        return f"[call {name}] {args[:limit]}"
+    if item_type == "function_call_output":
+        output = item.get("output", "")
+        text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+        return f"[output] {text[:limit]}"
+    if item_type == "reasoning":
+        parts = []
+        for c in item.get("content", []):
+            if isinstance(c, dict) and isinstance(c.get("text"), str):
+                parts.append(c["text"])
+        return f"[reasoning] {' '.join(parts)[:limit]}"
+    return f"[{item_type or 'unknown'}] {json.dumps(item, ensure_ascii=False)[:limit]}"
 
 
 def _request_body_text(lines: list[str]) -> str:
@@ -280,6 +319,41 @@ def _process_request_body(lines: list[str], turn: Turn, state: dict[str, Any]) -
     turn.session_id = _session_id(body) or turn.session_id
     turn.static_context_chars = _static_context_chars(body)
     turn.request_body_chars = len("".join(lines))
+
+    # Context fingerprinting for cache-break analysis.
+    instructions = body.get("instructions", "")
+    turn.instructions_hash = hashlib.sha256(
+        (instructions if isinstance(instructions, str) else "").encode()
+    ).hexdigest()[:16]
+
+    tools = body.get("tools", [])
+    if isinstance(tools, list):
+        tool_sigs = sorted(
+            t.get("name", "") for t in tools if isinstance(t, dict)
+        )
+        turn.tool_names = tool_sigs
+        turn.tools_hash = hashlib.sha256(
+            json.dumps(tool_sigs, sort_keys=True).encode()
+        ).hexdigest()[:16]
+
+    delta_marker = body.get("__delta__")
+    if isinstance(delta_marker, dict):
+        turn.is_delta_trimmed = True
+        turn.delta_elided = int(delta_marker.get("elided", 0))
+        turn.input_item_count = int(delta_marker.get("total", 0))
+    else:
+        input_items = body.get("input", [])
+        turn.input_item_count = len(input_items) if isinstance(input_items, list) else 0
+
+    # Store per-item hashes and previews for cache-break diffing.
+    input_items_all = body.get("input", [])
+    if isinstance(input_items_all, list):
+        for item in input_items_all:
+            canonical = json.dumps(item, sort_keys=True, separators=(",", ":"))
+            turn.input_hashes.append(hashlib.sha256(canonical.encode()).hexdigest()[:16])
+            preview = _item_preview(item)
+            turn.input_previews.append(preview)
+
     if state["first_user_by_session"].get(turn.session_id) is None:
         input_items = body.get("input", [])
         if isinstance(input_items, list):
@@ -683,6 +757,34 @@ def _iter_log_paths(inputs: list[Path]) -> list[Path]:
     return paths
 
 
+def _find_divergence(prev: Turn, curr: Turn) -> dict[str, Any]:
+    """Find the first divergent input item between two turns and return old/new previews."""
+    prev_hashes = prev.input_hashes
+    curr_hashes = curr.input_hashes
+    min_len = min(len(prev_hashes), len(curr_hashes))
+    for i in range(min_len):
+        if prev_hashes[i] != curr_hashes[i]:
+            old = prev.input_previews[i] if i < len(prev.input_previews) else ""
+            new = curr.input_previews[i] if i < len(curr.input_previews) else ""
+            return {
+                "item_index": i,
+                "total_prev": len(prev_hashes),
+                "total_curr": len(curr_hashes),
+                "old": old,
+                "new": new,
+            }
+    # All shared items match — one side has more items (pure append, no break).
+    if len(prev_hashes) != len(curr_hashes):
+        return {
+            "item_index": min_len,
+            "total_prev": len(prev_hashes),
+            "total_curr": len(curr_hashes),
+            "old": "",
+            "new": "",
+        }
+    return {"item_index": -1, "total_prev": len(prev_hashes), "total_curr": len(curr_hashes), "old": "", "new": ""}
+
+
 def _shorten_args(call: ToolCall, limit: int = 120) -> str:
     parsed = _parse_json_value(call.arguments)
     if call.name == "exec_command" and isinstance(parsed, dict):
@@ -779,6 +881,26 @@ def build_evidence(
         if streak_start is not None and len(session_turns) - streak_start >= 4:
             streaks.append({"start": streak_start, "end": session_turns[-1].index, "length": len(session_turns) - streak_start})
 
+        # Cache-break detection: compare consecutive turns for ratio drops
+        # and emit old/new previews at the first divergent input item.
+        cache_breaks = []
+        prev_turn: Turn | None = None
+        for turn in session_turns:
+            if prev_turn is not None and prev_turn.input_tokens > 0 and turn.input_tokens > 0:
+                prev_ratio = prev_turn.cache_ratio
+                curr_ratio = turn.cache_ratio
+                if prev_ratio > 0.8 and curr_ratio < prev_ratio - 0.2:
+                    divergence = _find_divergence(prev_turn, turn)
+                    cache_breaks.append({
+                        "turn": turn.index,
+                        "prev_ratio": round(prev_ratio, 3),
+                        "curr_ratio": round(curr_ratio, 3),
+                        "input_tokens": turn.input_tokens,
+                        "wasted_tokens": round(turn.input_tokens * (1 - curr_ratio)),
+                        "divergence": divergence,
+                    })
+            prev_turn = turn
+
         task = ""
         for turn in session_turns:
             if turn.first_user_text:
@@ -798,6 +920,7 @@ def build_evidence(
             "repeated_calls": repeated[:15],
             "failure_turns": failures,
             "tool_only_streaks": streaks,
+            "cache_breaks": cache_breaks,
         })
 
     total_input = sum(t.input_tokens for t in analysis.turns)
