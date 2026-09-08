@@ -881,8 +881,9 @@ def build_evidence(
         if streak_start is not None and len(session_turns) - streak_start >= 4:
             streaks.append({"start": streak_start, "end": session_turns[-1].index, "length": len(session_turns) - streak_start})
 
-        # Cache-break detection: compare consecutive turns for ratio drops
-        # and emit old/new previews at the first divergent input item.
+        # Cache-break detection: compare consecutive turns for ratio drops.
+        # Filter out compactions/restarts (dramatic input shrink + item 0 divergence)
+        # to focus on mid-session breakage where cache could have been preserved.
         cache_breaks = []
         prev_turn: Turn | None = None
         for turn in session_turns:
@@ -891,14 +892,19 @@ def build_evidence(
                 curr_ratio = turn.cache_ratio
                 if prev_ratio > 0.8 and curr_ratio < prev_ratio - 0.2:
                     divergence = _find_divergence(prev_turn, turn)
-                    cache_breaks.append({
-                        "turn": turn.index,
-                        "prev_ratio": round(prev_ratio, 3),
-                        "curr_ratio": round(curr_ratio, 3),
-                        "input_tokens": turn.input_tokens,
-                        "wasted_tokens": round(turn.input_tokens * (1 - curr_ratio)),
-                        "divergence": divergence,
-                    })
+                    is_compaction = (
+                        divergence["item_index"] == 0
+                        and turn.input_tokens < prev_turn.input_tokens * 0.5
+                    )
+                    if not is_compaction:
+                        cache_breaks.append({
+                            "turn": turn.index,
+                            "prev_ratio": round(prev_ratio, 3),
+                            "curr_ratio": round(curr_ratio, 3),
+                            "input_tokens": turn.input_tokens,
+                            "wasted_tokens": round(turn.input_tokens * (1 - curr_ratio)),
+                            "divergence": divergence,
+                        })
             prev_turn = turn
 
         task = ""
@@ -974,6 +980,15 @@ Analyze the evidence for:
 5. **Workflow gaps** — is the agent missing project-level knowledge that would
    help it avoid exploration? Are there commands, file locations, or conventions
    it keeps re-discovering?
+
+6. **Cache breakage** — turns where the cache-hit ratio drops significantly
+   from the previous turn, but the context is still accumulating (i.e. not a
+   compaction boundary). The evidence includes `cache_breaks` per session with
+   the old/new preview of the first divergent `input[]` item. Analyze what
+   changed and why: a toolset change, a system-prompt tweak, a modified
+   earlier tool output, or a reordered message. Propose how to keep the
+   prefix stable. Ignore compaction breaks (where input_tokens drops by
+   >50% and the entire context is rebuilt — that is expected).
 
 For each finding:
 - Cite specific session IDs and turn numbers.
