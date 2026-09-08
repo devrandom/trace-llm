@@ -117,13 +117,14 @@ def _ts() -> str:
 def log_request(
     provider: str, method: str, url: str, headers: dict, body: bytes | None,
     detail_stream=None, delta_offset: int = 0, delta_items: list | None = None,
-    parsed_body: dict | None = None,
+    parsed_body: dict | None = None, backtrack: dict | None = None,
 ) -> None:
     """Write detailed JSON request log. Goes to detail_stream if provided, else stdout.
 
     When delta info is available (delta_offset > 0 and delta_items is not None),
     writes a delta-trimmed body: only the new input[] items plus an elision
     marker, to avoid O(n²) log growth across a session.
+    When backtrack info is available, includes it in the __delta__ marker.
     """
     out = detail_stream if detail_stream is not None else sys.stdout
     print(f"\n{_separator(f'REQUEST  [{provider}] {_ts()}')}", file=out)
@@ -133,19 +134,25 @@ def log_request(
         if val:
             print(f"  {h}: {_mask(val) if h in SECRET_HEADERS else val}", file=out)
     if body:
-        trimmed = _trimmed_body(parsed_body, delta_offset, delta_items or [])
+        trimmed = _trimmed_body(parsed_body, delta_offset, delta_items or [], backtrack)
         print(f"\n{_try_format_json(trimmed if trimmed is not None else body)}", file=out)
     out.flush()
 
 
-def _trimmed_body(parsed_body: dict | None, delta_offset: int, delta_items: list) -> bytes | None:
+def _trimmed_body(
+    parsed_body: dict | None, delta_offset: int, delta_items: list,
+    backtrack: dict | None = None,
+) -> bytes | None:
     """Return a JSON body with input[] delta-trimmed, or None if not applicable."""
     if not parsed_body or delta_offset == 0:
         return None
     trimmed = dict(parsed_body)
     total = len(trimmed.get("input", []))
     trimmed["input"] = delta_items
-    trimmed["__delta__"] = {"elided": delta_offset, "total": total}
+    marker: dict = {"elided": delta_offset, "total": total}
+    if backtrack:
+        marker["backtrack"] = backtrack
+    trimmed["__delta__"] = marker
     return json.dumps(trimmed, ensure_ascii=False).encode("utf-8")
 
 
@@ -305,25 +312,26 @@ def _session_state_path(log_dir: Path, state_id: str) -> Path:
 def _load_session_state(log_dir, state_id: str) -> dict:
     """Load the last seen state for this session context. Missing file → empty state.
 
-    Returns a dict that may contain `input_hashes` (list[str]) and
-    `system_signature` (str). Missing keys default to safe empty values; an
-    unreadable or malformed file also defaults to empty state."""
+    Returns a dict that may contain `input_items` (list of previously seen
+    input[] items, canonical JSON) and `system_signature` (str).
+    Missing keys default to safe empty values; an unreadable or malformed
+    file also defaults to empty state."""
     path = _session_state_path(log_dir, state_id)
     if not path.is_file():
-        return {"input_hashes": [], "system_signature": ""}
+        return {"input_items": [], "system_signature": ""}
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
         if not isinstance(data, dict):
-            return {"input_hashes": [], "system_signature": ""}
-        hashes = data.get("input_hashes", [])
+            return {"input_items": [], "system_signature": ""}
+        items = data.get("input_items", [])
         sig = data.get("system_signature", "")
         return {
-            "input_hashes": hashes if isinstance(hashes, list) else [],
+            "input_items": items if isinstance(items, list) else [],
             "system_signature": sig if isinstance(sig, str) else "",
         }
     except (OSError, json.JSONDecodeError):
-        return {"input_hashes": [], "system_signature": ""}
+        return {"input_items": [], "system_signature": ""}
 
 
 def _save_session_state(log_dir, state_id: str, state: dict) -> None:
@@ -339,38 +347,50 @@ def _save_session_state(log_dir, state_id: str, state: dict) -> None:
         pass
 
 
-def _compute_delta(prev_hashes: list[str], new_items: list[dict]) -> tuple[list, int]:
-    """Compare new_items to a prior list of per-item hashes.
-    Returns (delta_items, backtrack_chars):
-      - delta_items: items appended beyond the prior prefix (the new "client → agent")
-      - backtrack_chars: total character delta of any non-last item that diverged
-    Common case (clean extension): delta = tail, backtrack = 0.
-    Edit to a non-last item: counts as a backtrack; the last item still counts as delta.
+def _item_canonical(item: dict) -> str:
+    """Canonical JSON string for an input item, used for equality comparison."""
+    return json.dumps(item, sort_keys=True, separators=(",", ":"))
+
+
+def _compute_delta(prev_items: list[dict], new_items: list[dict]) -> tuple[list, int, int]:
+    """Compare new_items to the prior full list of input items.
+
+    Returns (delta_items, backtrack_index, backtrack_chars):
+      - delta_items: items appended beyond the prior prefix
+      - backtrack_index: index of the first divergent item, or -1 if no backtrack
+      - backtrack_chars: absolute character delta at the divergence point
+    Common case (clean extension): delta = tail, backtrack_index = -1.
     """
-    prev_n = len(prev_hashes)
+    prev_n = len(prev_items)
     new_n = len(new_items)
     if prev_n == 0:
-        return list(new_items), 0
+        return list(new_items), -1, 0
 
-    prefix_matches = all(
-        _hash_input_item(new_items[i]) == prev_hashes[i]
-        for i in range(min(prev_n, new_n))
-    )
-    if prefix_matches:
-        if new_n >= prev_n:
-            return list(new_items[prev_n:]), 0
-        # Client truncated earlier context — treat as backtrack. We don't have
-        # the dropped items anymore, so estimate from their stored hash lengths.
-        return [], sum(len(prev_hashes[i]) for i in range(new_n, prev_n))
-
-    backtrack = 0
+    # Find first divergence.
+    divergence = -1
     for i in range(min(prev_n, new_n)):
-        if _hash_input_item(new_items[i]) != prev_hashes[i] and i < new_n - 1:
-            backtrack += abs(
-                len(json.dumps(new_items[i], sort_keys=True))
-                - len(json.dumps(prev_hashes[i]))
-            )
-    return (list(new_items[prev_n:]) if new_n > prev_n else []), backtrack
+        if _item_canonical(new_items[i]) != _item_canonical(prev_items[i]):
+            divergence = i
+            break
+
+    if divergence == -1:
+        # Prefix matches. Pure append or truncation.
+        if new_n >= prev_n:
+            return list(new_items[prev_n:]), -1, 0
+        # Truncation — treat as backtrack at the first dropped item.
+        old = _item_canonical(prev_items[new_n]) if new_n < prev_n else ""
+        backtrack_chars = sum(len(_item_canonical(prev_items[i])) for i in range(new_n, prev_n))
+        return [], new_n, backtrack_chars
+
+    # Real divergence at index `divergence`.
+    old_text = _item_canonical(prev_items[divergence])
+    new_text = _item_canonical(new_items[divergence])
+    backtrack_chars = abs(len(old_text) - len(new_text)) if old_text != new_text else 0
+    # Delta starts after the divergent item — but if the divergence is at
+    # the last item and new has more items, include the divergent replacement
+    # and everything after it.
+    delta_start = divergence if divergence >= prev_n - 1 else divergence + 1
+    return list(new_items[delta_start:]), divergence, backtrack_chars
 
 
 def _extract_turn_items(item) -> list[tuple[str, str, str]]:
@@ -639,24 +659,35 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
     sid = session_id_for(parsed_body or {}, dict(request.headers))
     new_items = (parsed_body or {}).get("input", []) if isinstance(parsed_body, dict) else []
     delta_items: list = []
+    backtrack_index = -1
     backtrack_chars = 0
     state_id: str | None = None
-    state: dict = {"input_hashes": [], "system_signature": ""}
+    state: dict = {"input_items": [], "system_signature": ""}
     if sid and isinstance(new_items, list):
         state_id = _state_id_for(parsed_body or {}, dict(request.headers))
-        state = _load_session_state(log_dir, state_id) if log_dir and state_id else {"input_hashes": [], "system_signature": ""}
-        prev_hashes = state.get("input_hashes", [])
-        delta_items, backtrack_chars = _compute_delta(prev_hashes, new_items)
+        state = _load_session_state(log_dir, state_id) if log_dir and state_id else {"input_items": [], "system_signature": ""}
+        prev_items = state.get("input_items", [])
+        delta_items, backtrack_index, backtrack_chars = _compute_delta(prev_items, new_items)
 
     # Detailed JSON log (always written, even when human output is quiet).
     # When we have session delta info, write a delta-trimmed body to avoid
     # O(n²) log growth.
+    backtrack_info = None
+    if backtrack_index >= 0:
+        prev_items = state.get("input_items", [])
+        backtrack_info = {
+            "index": backtrack_index,
+            "chars": backtrack_chars,
+            "old": _item_canonical(prev_items[backtrack_index])[:500] if backtrack_index < len(prev_items) else "",
+            "new": _item_canonical(new_items[backtrack_index])[:500] if backtrack_index < len(new_items) else "",
+        }
     log_request(
         provider, request.method, upstream_url, dict(request.headers), req_body,
         detail_stream,
         delta_offset=len(new_items) - len(delta_items) if delta_items else 0,
         delta_items=delta_items,
         parsed_body=parsed_body,
+        backtrack=backtrack_info,
     )
 
     # Save session state for delta tracking (needed for both detail log
@@ -666,7 +697,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
         meta = (parsed_body or {}).get("client_metadata") if isinstance(parsed_body, dict) else None
         turn_id = meta.get("turn_id") if isinstance(meta, dict) else None
         _save_session_state(log_dir, state_id, {
-            "input_hashes": [_hash_input_item(i) for i in new_items],
+            "input_items": new_items,
             "last_turn_id": turn_id,
             "system_signature": new_sig,
         })

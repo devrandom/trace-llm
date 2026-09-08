@@ -63,6 +63,10 @@ class Turn:
     input_item_count: int = 0
     input_hashes: list[str] = field(default_factory=list)
     input_previews: list[str] = field(default_factory=list)
+    backtrack_index: int = -1
+    backtrack_chars: int = 0
+    backtrack_old: str = ""
+    backtrack_new: str = ""
 
     @property
     def total_tokens(self) -> int:
@@ -341,6 +345,12 @@ def _process_request_body(lines: list[str], turn: Turn, state: dict[str, Any]) -
         turn.is_delta_trimmed = True
         turn.delta_elided = int(delta_marker.get("elided", 0))
         turn.input_item_count = int(delta_marker.get("total", 0))
+        backtrack = delta_marker.get("backtrack")
+        if isinstance(backtrack, dict):
+            turn.backtrack_index = int(backtrack.get("index", -1))
+            turn.backtrack_chars = int(backtrack.get("chars", 0))
+            turn.backtrack_old = str(backtrack.get("old", ""))[:500]
+            turn.backtrack_new = str(backtrack.get("new", ""))[:500]
     else:
         input_items = body.get("input", [])
         turn.input_item_count = len(input_items) if isinstance(input_items, list) else 0
@@ -882,11 +892,14 @@ def build_evidence(
         if streak_start is not None and len(session_turns) - streak_start >= 4:
             streaks.append({"start": streak_start, "end": session_turns[-1].index, "length": len(session_turns) - streak_start})
 
-        # Cache-break detection: compare consecutive turns for ratio drops.
-        # Only compare turns with full (non-delta-trimmed) bodies — delta-trimmed
-        # bodies have misaligned input_hashes, so hash comparison is meaningless.
-        # Compaction/restart breaks (dramatic input shrink + item 0 divergence)
-        # are also excluded.
+        # Cache-break detection: two sources.
+        #
+        # 1. Proxy-reported backtracks: the __delta__.backtrack field in
+        #    delta-trimmed bodies carries the divergence index, char delta,
+        #    and truncated old/new context. This works for every turn.
+        # 2. Full-body turns (no __delta__): compare cache ratios and
+        #    input_hashes directly. Compaction boundaries (input shrink >50%
+        #    with divergence at item 0) are excluded.
         cache_breaks = []
         prev_turn: Turn | None = None
         for turn in session_turns:
@@ -894,23 +907,39 @@ def build_evidence(
                 prev_ratio = prev_turn.cache_ratio
                 curr_ratio = turn.cache_ratio
                 if prev_ratio > 0.8 and curr_ratio < prev_ratio - 0.2:
-                    if turn.is_delta_trimmed or prev_turn.is_delta_trimmed:
-                        prev_turn = turn
-                        continue
-                    divergence = _find_divergence(prev_turn, turn)
-                    is_compaction = (
-                        divergence["item_index"] == 0
-                        and turn.input_tokens < prev_turn.input_tokens * 0.5
-                    )
-                    if not is_compaction:
+                    if turn.backtrack_index >= 0:
+                        # Proxy-reported backtrack.
                         cache_breaks.append({
                             "turn": turn.index,
                             "prev_ratio": round(prev_ratio, 3),
                             "curr_ratio": round(curr_ratio, 3),
                             "input_tokens": turn.input_tokens,
                             "wasted_tokens": round(turn.input_tokens * (1 - curr_ratio)),
-                            "divergence": divergence,
+                            "divergence": {
+                                "item_index": turn.backtrack_index,
+                                "total_prev": turn.delta_elided + len(turn.input_hashes),
+                                "total_curr": turn.delta_elided + len(turn.input_hashes),
+                                "old": turn.backtrack_old,
+                                "new": turn.backtrack_new,
+                                "source": "proxy_backtrack",
+                            },
                         })
+                    elif not turn.is_delta_trimmed and not prev_turn.is_delta_trimmed:
+                        # Full-body comparison.
+                        divergence = _find_divergence(prev_turn, turn)
+                        is_compaction = (
+                            divergence["item_index"] == 0
+                            and turn.input_tokens < prev_turn.input_tokens * 0.5
+                        )
+                        if not is_compaction:
+                            cache_breaks.append({
+                                "turn": turn.index,
+                                "prev_ratio": round(prev_ratio, 3),
+                                "curr_ratio": round(curr_ratio, 3),
+                                "input_tokens": turn.input_tokens,
+                                "wasted_tokens": round(turn.input_tokens * (1 - curr_ratio)),
+                                "divergence": divergence,
+                            })
             prev_turn = turn
 
         task = ""

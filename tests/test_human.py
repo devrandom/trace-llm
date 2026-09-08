@@ -88,38 +88,45 @@ def _user_item(text: str, role: str = "user") -> dict:
 class TestComputeDelta:
     def test_empty_prev_returns_all_new(self):
         items = [_user_item("a"), _user_item("b")]
-        delta, backtrack = _compute_delta([], items)
+        delta, backtrack_index, backtrack_chars = _compute_delta([], items)
         assert delta == items
-        assert backtrack == 0
+        assert backtrack_index == -1
+        assert backtrack_chars == 0
 
     def test_clean_extension_returns_only_tail(self):
         prev = [_user_item("a"), _user_item("b")]
         new = [_user_item("a"), _user_item("b"), _user_item("c")]
-        delta, backtrack = _compute_delta([_hash_input_item(i) for i in prev], new)
+        delta, backtrack_index, backtrack_chars = _compute_delta(prev, new)
         assert delta == [_user_item("c")]
-        assert backtrack == 0
+        assert backtrack_index == -1
+        assert backtrack_chars == 0
 
-    def test_last_item_rewrite_is_not_a_backtrack(self):
+    def test_last_item_rewrite_diverges_for_cache(self):
         prev = [_user_item("a"), _user_item("b")]
         new = [_user_item("a"), _user_item("b-edited")]
-        delta, backtrack = _compute_delta([_hash_input_item(i) for i in prev], new)
-        assert backtrack == 0
-        # The new last item is not part of the delta (it replaces the prior last).
-        assert delta == []
+        delta, backtrack_index, backtrack_chars = _compute_delta(prev, new)
+        # A last-item rewrite IS a divergence for cache purposes — the prefix
+        # changed. But the new item is part of the delta for logging.
+        assert backtrack_index == 1
+        assert backtrack_chars > 0
+        assert delta == [_user_item("b-edited")]
 
     def test_earlier_item_rewrite_counts_as_backtrack(self):
         prev = [_user_item("first message"), _user_item("b")]
         new = [_user_item("first message EDITED"), _user_item("b")]
-        delta, backtrack = _compute_delta([_hash_input_item(i) for i in prev], new)
-        assert backtrack > 0
-        assert delta == []
+        delta, backtrack_index, backtrack_chars = _compute_delta(prev, new)
+        assert backtrack_index == 0
+        assert backtrack_chars > 0
+        # delta includes items from the divergence point onward.
+        assert delta == [_user_item("b")]
 
     def test_truncation_counts_as_backtrack(self):
         prev = [_user_item("a"), _user_item("b"), _user_item("c")]
         new = [_user_item("a")]
-        delta, backtrack = _compute_delta([_hash_input_item(i) for i in prev], new)
+        delta, backtrack_index, backtrack_chars = _compute_delta(prev, new)
         assert delta == []
-        assert backtrack > 0
+        assert backtrack_index == 1
+        assert backtrack_chars > 0
 
 
 # ---------- _hash_input_item ----------
