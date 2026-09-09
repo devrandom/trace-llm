@@ -1199,7 +1199,7 @@ class _TeeWriter:
 
 
 _LOG_NAME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{6}(?:-\d+)?\.log\Z")
-_LOG_KEEP_DEFAULT = 5
+_LOG_KEEP_DEFAULT = 20
 _LOG_MAX_SIZE_DEFAULT = 100 * 1024 * 1024  # 100 MB
 
 
