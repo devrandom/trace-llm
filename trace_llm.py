@@ -174,7 +174,7 @@ def _strip_response_echo(body: bytes) -> bytes:
         parsed = json.loads(body)
         if isinstance(parsed, dict) and ("instructions" in parsed or "tools" in parsed):
             for key in ("instructions", "tools"):
-                if key in parsed:
+                if key in parsed and parsed[key] is not None:
                     parsed[key] = f"<echoed from request, {len(json.dumps(parsed[key]))} chars>"
             return json.dumps(parsed, ensure_ascii=False).encode("utf-8")
         return body
@@ -189,9 +189,9 @@ def _strip_response_echo(body: bytes) -> bytes:
             payload = _parse_sse_json(line[6:])
             if payload and isinstance(payload.get("response"), dict):
                 resp = payload["response"]
-                if "instructions" in resp:
+                if resp.get("instructions") is not None:
                     resp["instructions"] = f"<echoed, {len(resp['instructions'])} chars>"
-                if "tools" in resp:
+                if resp.get("tools") is not None:
                     resp["tools"] = f"<echoed, {len(json.dumps(resp['tools']))} tools>"
                 out_lines.append("data: " + json.dumps(payload, ensure_ascii=False))
                 continue

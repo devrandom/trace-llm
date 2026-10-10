@@ -91,6 +91,16 @@ class TestStripResponseEcho:
         body = b"not json"
         assert _strip_response_echo(body) == body
 
+    def test_sse_null_instructions_tools_unchanged(self):
+        payload = {"response": {"id": "r", "instructions": None, "tools": None, "output": []},
+                   "type": "response.completed"}
+        body = f"data: {json.dumps(payload)}\n\n".encode()
+        assert _strip_response_echo(body) == body
+
+    def test_json_null_instructions_tools_unchanged(self):
+        body = json.dumps({"id": "x", "instructions": None, "tools": None, "output": []}).encode()
+        assert _strip_response_echo(body) == body
+
     def test_multi_event_sse_all_stripped(self):
         instr = "x" * 5000
         events = []
