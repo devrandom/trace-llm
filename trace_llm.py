@@ -1085,7 +1085,7 @@ def make_app(providers: dict[str, str], quiet: bool, detail_stream=None, log_dir
     detail_stream: where the detailed JSON log goes (open file, or None for stdout).
     log_dir: parent directory for per-session state files (or None to disable).
     """
-    app = web.Application(client_max_size=32 * 1024 * 1024)
+    app = web.Application(client_max_size=64 * 1024 * 1024)
     app["providers"] = providers
     app["quiet"] = quiet
     app["detail_stream"] = detail_stream
