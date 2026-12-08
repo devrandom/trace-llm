@@ -1326,3 +1326,47 @@ async def test_split_data_then_new_event_with_marker_aborts(
     # `response.refusal.delta` (which has no marker and would otherwise
     # have been emitted to the client).
     assert "response.refusal.delta" not in out.split("⚠ abort")[1]
+
+
+async def test_upstream_timeout_is_logged_with_traceback(monkeypatch):
+    import asyncio
+
+    import trace_llm as t
+    from aiohttp import ClientTimeout
+
+    monkeypatch.setattr(t, "_UPSTREAM_TIMEOUT", ClientTimeout(total=0.2))
+
+    class _SlowUpstream:
+        def __init__(self):
+            self.app = web.Application()
+            self.app.router.add_route("*", "/{path:.*}", self._handle)
+
+        async def _handle(self, request):
+            await asyncio.sleep(1)
+            return web.json_response({"ok": True})
+
+    up = _SlowUpstream()
+    up_srv = TestServer(up.app)
+    await up_srv.start_server()
+    detail = io.StringIO()
+    proxy_app = make_app(
+        {"echo": f"http://{up_srv.host}:{up_srv.port}"},
+        quiet=True,
+        detail_stream=detail,
+    )
+    proxy_srv = TestServer(proxy_app)
+    await proxy_srv.start_server()
+    try:
+        async with ClientSession() as c:
+            r = await c.post(
+                f"http://{proxy_srv.host}:{proxy_srv.port}/echo/v1/responses",
+                json={"stream": True},
+            )
+            assert r.status == 504
+    finally:
+        await proxy_srv.close()
+        await up_srv.close()
+
+    logged = detail.getvalue()
+    assert "⚠ proxy error: TimeoutError" in logged
+    assert "Traceback" in logged

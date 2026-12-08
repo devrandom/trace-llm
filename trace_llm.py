@@ -44,6 +44,7 @@ import re
 import sys
 import time
 import tomllib
+import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -88,6 +89,12 @@ HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade",
 }
+
+# Upstream LLM calls can spend minutes in prompt prefill before the first SSE
+# byte, and a long streamed generation can run longer still. Bound connection
+# setup only; a total or read timeout here aborts work the client is still
+# waiting for. Client cancellation propagates through aiohttp.
+_UPSTREAM_TIMEOUT = ClientTimeout(total=None, sock_connect=30, sock_read=None)
 
 # ---------------------------------------------------------------------------
 # Logging helpers
@@ -675,6 +682,44 @@ def _log_abort_warning(trigger: tuple[str, str, str], detail_stream=None) -> Non
         detail_stream.flush()
 
 
+def _log_proxy_error(exc: BaseException, request: web.Request) -> None:
+    """Surface handler failures that aiohttp would otherwise log without a traceback.
+
+    aiohttp handles handler timeouts by calling `handle_error()` without the
+    exception, so it logs only "Error handling request" (the timeout detail is
+    debug-level). Mirror the exception and traceback into the detail log so a
+    later operator can see why a request failed.
+    """
+    detail_stream = request.app.get("detail_stream")
+    quiet = request.app.get("quiet", False)
+    lines = (
+        f"⚠ proxy error: {type(exc).__name__}: {exc}",
+        f"  route: {request.method} {request.path}",
+    )
+    if not quiet:
+        for line in lines:
+            _log_human(line, "red")
+    if detail_stream is not None:
+        print(f"\n{_separator(f'ERROR  {_ts()}')}", file=detail_stream)
+        for line in lines:
+            print(line, file=detail_stream)
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=detail_stream)
+        detail_stream.flush()
+
+
+@web.middleware
+async def _log_handler_errors(request: web.Request, handler):
+    try:
+        return await handler(request)
+    except (asyncio.CancelledError, ConnectionResetError, web.HTTPException):
+        # Client hangups and normal HTTP responses are not proxy failures. The
+        # inline-tool-call abort logs its own warning before raising.
+        raise
+    except Exception as exc:
+        _log_proxy_error(exc, request)
+        raise
+
+
 async def handle(request: web.Request) -> web.Response | web.StreamResponse:
     session: ClientSession = request.app["session"]
     quiet: bool = request.app["quiet"]
@@ -826,7 +871,7 @@ async def handle(request: web.Request) -> web.Response | web.StreamResponse:
     if parsed_body is not None:
         is_stream = parsed_body.get("stream", False)
 
-    timeout = ClientTimeout(total=300, sock_read=300)
+    timeout = _UPSTREAM_TIMEOUT
 
     if is_stream:
         async with session.request(
@@ -1085,7 +1130,10 @@ def make_app(providers: dict[str, str], quiet: bool, detail_stream=None, log_dir
     detail_stream: where the detailed JSON log goes (open file, or None for stdout).
     log_dir: parent directory for per-session state files (or None to disable).
     """
-    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app = web.Application(
+        client_max_size=64 * 1024 * 1024,
+        middlewares=[_log_handler_errors],
+    )
     app["providers"] = providers
     app["quiet"] = quiet
     app["detail_stream"] = detail_stream
